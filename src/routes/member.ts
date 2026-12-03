@@ -44,6 +44,8 @@ const zTripBase = z.object({
 /* ---------- trips ---------- */
 memberRouter.get('/trips/mine', async (req, res) => { res.json(await run(req, ctx => views.myTrips(ctx))); });
 
+memberRouter.get('/me/claims', async (req, res) => { res.json(await run(req, ctx => views.myClaims(ctx))); });
+
 memberRouter.post('/trips', async (req, res) => {
   const b = parse(zTripBase.extend({ clientId: z.string().max(64).nullish(), inviteeIds: z.array(zId).max(50).optional(), createdOffline: z.boolean().optional() }), req.body);
   const trip = await run(req, ctx => trips.createTrip(ctx, b));
@@ -245,7 +247,8 @@ memberRouter.get('/notifications', async (req, res) => {
   const u = me(req);
   const before = req.query.before ? new Date(String(req.query.before)) : null;
   const limit = Math.min(Number(req.query.limit ?? 50), 200);
-  const channels = u.client === 'web' ? ['web', 'both'] : ['app', 'both'];
+  // Finance users also see their finance alerts (claims ready, replies) in the mobile app.
+  const channels = u.client === 'web' ? ['web', 'both'] : u.isFinance ? ['app', 'both', 'web'] : ['app', 'both'];
   const rows = await db.select().from(schema.notifications)
     .where(and(eq(schema.notifications.userId, u.id), inArray(schema.notifications.channel, channels), before ? lt(schema.notifications.createdAt, before) : sql`true`))
     .orderBy(desc(schema.notifications.createdAt)).limit(limit);
@@ -256,7 +259,8 @@ memberRouter.get('/notifications', async (req, res) => {
 memberRouter.post('/notifications/read', async (req, res) => {
   const b = parse(z.object({ ids: z.array(zId).optional(), all: z.boolean().optional() }), req.body);
   const u = me(req);
-  const channels = u.client === 'web' ? ['web', 'both'] : ['app', 'both'];
+  // Finance users also see their finance alerts (claims ready, replies) in the mobile app.
+  const channels = u.client === 'web' ? ['web', 'both'] : u.isFinance ? ['app', 'both', 'web'] : ['app', 'both'];
   await db.update(schema.notifications).set({ readAt: new Date() }).where(and(eq(schema.notifications.userId, u.id), isNull(schema.notifications.readAt), inArray(schema.notifications.channel, channels),
     b.all ? sql`true` : inArray(schema.notifications.id, b.ids?.length ? b.ids : ['00000000-0000-0000-0000-000000000000'])));
   res.status(204).end();

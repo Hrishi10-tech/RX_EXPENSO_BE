@@ -27,6 +27,8 @@ export async function notify(ctx: Ctx, userIds: Array<string | null | undefined>
       const dto = notificationDto(r);
       if (r.channel === 'app' || r.channel === 'both') emitToUserClient(r.userId, 'mobile', 'notification', dto);
       if (r.channel === 'web' || r.channel === 'both') emitToUserClient(r.userId, 'web', 'notification', dto);
+      // Web-only rows go to finance users; their mobile app shows them too (finance in the app).
+      if (r.channel === 'web') emitToUserClient(r.userId, 'mobile', 'notification', dto);
     }
     await sendPush(rows);
   });

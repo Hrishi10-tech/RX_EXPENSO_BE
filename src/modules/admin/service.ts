@@ -15,7 +15,32 @@ const { users, departments, trips, tripMembers, refreshTokens } = schema;
 
 export interface UserInput {
   name: string; email: string; employeeCode: string; phone?: string | null; designation?: string | null; departmentId: string;
-  isFinance?: boolean; isAdmin?: boolean; password?: string | null;
+  isFinance?: boolean; password?: string | null;
+  tier?: Tier; managerId?: string | null;
+}
+type Tier = 'staff' | 'manager' | 'admin' | 'super_admin';
+
+/**
+ * Super admin and Admin share one access (isAdmin): they create departments, people and managers, and see the audit log.
+ * Every department has managers; staff report to a manager of their own department. A manager only looks at their team.
+ * Finance is a separate flag. isAdmin always follows the level, so the two never disagree.
+ */
+const isAdminTier = (t: Tier) => t === 'admin' || t === 'super_admin';
+
+/** Staff report to a manager of the same department; nobody else has a boss. */
+async function checkBoss(ctx: Ctx, tier: Tier, departmentId: string, managerId: string | null | undefined) {
+  if (!managerId) return null;
+  if (tier !== 'staff') throw badRequest('validation', 'Only staff report to a manager.', [{ field: 'managerId', message: 'Only staff report to a manager.' }]);
+  const b = (await ctx.tx.select().from(users).where(eq(users.id, managerId)))[0];
+  if (!b || !b.active || b.departmentId !== departmentId || b.tier !== 'manager') {
+    throw badRequest('validation', 'Pick a manager from the same department.', [{ field: 'managerId', message: 'Pick a manager in this department.' }]);
+  }
+  return b.id;
+}
+
+/** Someone who stops being a manager (or leaves, or moves) frees their team: they keep working, with no manager until one is picked. */
+async function releaseTeam(ctx: Ctx, bossId: string) {
+  await ctx.tx.update(users).set({ managerId: null, updatedAt: ctx.now }).where(eq(users.managerId, bossId));
 }
 
 /** At least two people keep the Finance role, so nobody has to verify or pay their own claim (FR-VER-10, W10). */
@@ -30,8 +55,11 @@ const safe = (u: typeof users.$inferSelect) => {
 };
 
 export async function listUsers(ctx: Ctx, f: { q?: string; departmentId?: string; role?: string; status?: string }) {
+  // Admins (Super admin and Admin): everyone. A manager: only their own team.
+  const scope = ctx.actor.isAdmin ? sql`true` : eq(users.managerId, ctx.actor.id ?? '');
   const rows = await ctx.tx.select({ u: users, d: departments }).from(users).innerJoin(departments, eq(departments.id, users.departmentId))
     .where(and(
+      scope,
       f.q?.trim() ? sql`(${users.name} ilike ${'%' + f.q.trim() + '%'} or ${users.email} ilike ${'%' + f.q.trim() + '%'} or ${users.employeeCode} ilike ${'%' + f.q.trim() + '%'})` : sql`true`,
       f.departmentId ? eq(users.departmentId, f.departmentId) : sql`true`,
       f.role === 'finance' ? eq(users.isFinance, true) : f.role === 'admin' ? eq(users.isAdmin, true) : sql`true`,
@@ -40,8 +68,11 @@ export async function listUsers(ctx: Ctx, f: { q?: string; departmentId?: string
   const running = await ctx.tx.select({ userId: tripMembers.userId, c: sql<number>`count(*)` }).from(tripMembers).innerJoin(trips, eq(trips.id, tripMembers.tripId))
     .where(and(eq(tripMembers.joinStatus, 'accepted'), inArray(trips.status, ['scheduled', 'active', 'extended']))).groupBy(tripMembers.userId);
   const lastSeen = await ctx.tx.select({ userId: refreshTokens.userId, client: refreshTokens.client, at: sql<Date>`max(${refreshTokens.lastUsedAt})` }).from(refreshTokens).groupBy(refreshTokens.userId, refreshTokens.client);
+  const bossIds = [...new Set(rows.map(r => r.u.managerId).filter((x): x is string => !!x))];
+  const bosses = bossIds.length ? await ctx.tx.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, bossIds)) : [];
+  const teamSize = await ctx.tx.select({ m: users.managerId, c: sql<number>`count(*)` }).from(users).where(and(eq(users.active, true), sql`${users.managerId} is not null`)).groupBy(users.managerId);
   return rows.map(({ u, d }) => ({
-    ...safe(u), departmentName: d.name, liveTrips: Number(running.find(r => r.userId === u.id)?.c ?? 0),
+    ...safe(u), departmentName: d.name, managerName: bosses.find(b => b.id === u.managerId)?.name ?? null, teamSize: Number(teamSize.find(t => t.m === u.id)?.c ?? 0), liveTrips: Number(running.find(r => r.userId === u.id)?.c ?? 0),
     lastMobile: lastSeen.find(l => l.userId === u.id && l.client === 'mobile')?.at ?? null, lastWeb: lastSeen.find(l => l.userId === u.id && l.client === 'web')?.at ?? null,
   }));
 }
@@ -53,12 +84,13 @@ async function checkUnique(ctx: Ctx, email: string, code: string, exceptId?: str
 }
 
 export async function createUser(ctx: Ctx, input: UserInput) {
+  const tier: Tier = input.tier ?? 'staff';
   await checkUnique(ctx, input.email, input.employeeCode);
   const dept = (await ctx.tx.select().from(departments).where(and(eq(departments.id, input.departmentId), isNull(departments.archivedAt))))[0];
   if (!dept) throw badRequest('validation', 'Pick a department.', [{ field: 'departmentId', message: 'Unknown department.' }]);
   const [u] = await ctx.tx.insert(users).values({
     name: input.name.trim(), email: input.email.trim().toLowerCase(), employeeCode: input.employeeCode.trim(), phone: input.phone?.trim() || null, designation: input.designation?.trim() || null,
-    departmentId: input.departmentId, isFinance: !!input.isFinance, isAdmin: !!input.isAdmin,
+    departmentId: input.departmentId, isFinance: !!input.isFinance, isAdmin: isAdminTier(tier), tier, managerId: await checkBoss(ctx, tier, input.departmentId, input.managerId),
     passwordHash: input.password ? await hashPassword(input.password) : null, createdAt: ctx.now, updatedAt: ctx.now,
   }).returning();
   await audit(ctx, { action: 'user.create', entity: 'user', entityId: u.id, after: safe(u) });
@@ -69,24 +101,30 @@ export async function createUser(ctx: Ctx, input: UserInput) {
 export async function updateUser(ctx: Ctx, id: string, patch: Partial<UserInput>) {
   const u = (await ctx.tx.select().from(users).where(eq(users.id, id)).for('update'))[0];
   if (!u) throw notFound('User');
+  const tier: Tier = patch.tier ?? u.tier;
+  const deptId = patch.departmentId ?? u.departmentId;
+  // A boss from another department, or one who is no longer senior enough, is dropped when the person moves or changes level.
+  const keepBoss = patch.managerId === undefined && deptId === u.departmentId && tier === u.tier;
+  const managerId = keepBoss ? u.managerId : await checkBoss(ctx, tier, deptId, patch.managerId ?? null);
   if (patch.email || patch.employeeCode) await checkUnique(ctx, patch.email ?? u.email, patch.employeeCode ?? u.employeeCode, id);
   if (patch.departmentId) {
     const dept = (await ctx.tx.select().from(departments).where(and(eq(departments.id, patch.departmentId), isNull(departments.archivedAt))))[0];
     if (!dept) throw badRequest('validation', 'Pick a department.', [{ field: 'departmentId', message: 'Unknown department.' }]);
   }
-  if (patch.isAdmin === false && u.isAdmin && id === ctx.actor.id) throw conflict('self_admin', 'You cannot remove your own administrator role.');
+  if (id === ctx.actor.id && u.isAdmin && !isAdminTier(tier)) throw conflict('self_admin', 'You cannot remove your own administrator role.');
   if (patch.isFinance === false && u.isFinance && u.active) await keepTwoFinance(ctx, id);
   const next = {
     name: patch.name?.trim() ?? u.name, email: patch.email?.trim().toLowerCase() ?? u.email, employeeCode: patch.employeeCode?.trim() ?? u.employeeCode,
     phone: patch.phone === undefined ? u.phone : patch.phone?.trim() || null, departmentId: patch.departmentId ?? u.departmentId,
     designation: patch.designation === undefined ? u.designation : patch.designation?.trim() || null,
-    isFinance: patch.isFinance ?? u.isFinance, isAdmin: patch.isAdmin ?? u.isAdmin,
+    isFinance: patch.isFinance ?? u.isFinance, isAdmin: isAdminTier(tier), tier, managerId,
     ...(patch.password ? { passwordHash: await hashPassword(patch.password) } : {}),
   };
   const [n] = await ctx.tx.update(users).set({ ...next, updatedAt: ctx.now }).where(eq(users.id, id)).returning();
+  if ((u.tier === 'manager' && tier !== 'manager') || u.departmentId !== deptId) await releaseTeam(ctx, id);
   const { passwordHash: _a, ...before } = u;
   const { passwordHash: _b, ...after } = n;
-  await audit(ctx, { action: u.departmentId !== n.departmentId ? 'user.department' : (u.isFinance !== n.isFinance || u.isAdmin !== n.isAdmin) ? 'user.roles' : 'user.update', entity: 'user', entityId: id, before, after, meta: patch.password ? { passwordReset: true } : {} });
+  await audit(ctx, { action: u.departmentId !== n.departmentId ? 'user.department' : (u.isFinance !== n.isFinance || u.isAdmin !== n.isAdmin || u.tier !== n.tier) ? 'user.roles' : 'user.update', entity: 'user', entityId: id, before, after, meta: patch.password ? { passwordReset: true } : {} });
   return safe(n);
 }
 
@@ -108,6 +146,7 @@ export async function deactivate(ctx: Ctx, id: string, reason?: string | null) {
   if (u.isFinance) await keepTwoFinance(ctx, id);
   const impact = await deactivationImpact(ctx, id);
   const [n] = await ctx.tx.update(users).set({ active: false, deactivatedAt: ctx.now, updatedAt: ctx.now }).where(eq(users.id, id)).returning();
+  await releaseTeam(ctx, id);
   await ctx.tx.update(tripMembers).set({ joinStatus: 'withdrawn', updatedAt: ctx.now }).where(and(eq(tripMembers.userId, id), eq(tripMembers.joinStatus, 'invited')));
   await audit(ctx, { action: 'user.deactivate', entity: 'user', entityId: id, before: { active: true }, after: { active: false }, meta: { reason: reason?.trim() || null, ownedLiveTrips: impact.ownedLiveTrips.map(t => t.ref) } });
   for (const t of impact.ownedLiveTrips) {
@@ -126,7 +165,8 @@ export async function reactivate(ctx: Ctx, id: string) {
 }
 
 export async function listDepartments(ctx: Ctx) {
-  const rows = await ctx.tx.select().from(departments).orderBy(asc(departments.name));
+  // Admins see every department; a manager sees their own.
+  const rows = (await ctx.tx.select().from(departments).orderBy(asc(departments.name))).filter(d => ctx.actor.isAdmin || d.id === ctx.actor.departmentId);
   const counts = await ctx.tx.select({ d: users.departmentId, c: sql<number>`count(*)` }).from(users).where(eq(users.active, true)).groupBy(users.departmentId);
   const live = await ctx.tx.select({ d: trips.departmentId, c: sql<number>`count(*)` }).from(trips).where(inArray(trips.status, ['scheduled', 'active', 'extended'])).groupBy(trips.departmentId);
   const yearStart = istDate(ctx.now).slice(0, 4) + '-01-01';

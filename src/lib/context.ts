@@ -6,10 +6,11 @@ export interface Actor {
   name: string;
   isFinance: boolean;
   isAdmin: boolean;
+  tier: 'staff' | 'manager' | 'admin' | 'super_admin';
   departmentId: string | null;
   client: 'mobile' | 'web' | 'system';
 }
-export const SYSTEM: Actor = { id: null, name: 'Expenso server', isFinance: false, isAdmin: false, departmentId: null, client: 'system' };
+export const SYSTEM: Actor = { id: null, name: 'Expenso server', isFinance: false, isAdmin: false, tier: 'staff', departmentId: null, client: 'system' };
 
 /** Everything a service needs: the transaction, who is acting, the clock, and work to run after commit. */
 export interface Ctx {

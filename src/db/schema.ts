@@ -5,7 +5,7 @@
  */
 import { sql } from 'drizzle-orm';
 import {
-  bigint, bigserial, boolean, date, doublePrecision, index, integer, jsonb, pgEnum, pgTable, text, timestamp, uniqueIndex, uuid,
+  bigint, bigserial, type AnyPgColumn, boolean, date, doublePrecision, index, integer, jsonb, pgEnum, pgTable, text, timestamp, uniqueIndex, uuid,
 } from 'drizzle-orm/pg-core';
 
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
@@ -15,6 +15,8 @@ const paise = (name: string) => bigint(name, { mode: 'number' });
 export const tripTypeEnum = pgEnum('trip_type', ['same_day', 'multi_day']);
 export const tripPurposeEnum = pgEnum('trip_purpose', ['client_meeting', 'conference', 'training', 'audit', 'installation', 'other']);
 export const tripStatusEnum = pgEnum('trip_status', ['scheduled', 'active', 'extended', 'closed', 'cancelled']);
+/** Super admin and Admin share one access (isAdmin); each department has managers, and staff report to a manager. */
+export const userTierEnum = pgEnum('user_tier', ['staff', 'manager', 'admin', 'super_admin']);
 export const memberRoleEnum = pgEnum('member_role', ['owner', 'member']);
 export const joinStatusEnum = pgEnum('join_status', ['invited', 'accepted', 'declined', 'withdrawn', 'expired']);
 export const startMethodEnum = pgEnum('start_method', ['manual', 'automatic']);
@@ -57,6 +59,8 @@ export const users = pgTable('users', {
   departmentId: uuid('department_id').notNull().references(() => departments.id),
   isFinance: boolean('is_finance').notNull().default(false),
   isAdmin: boolean('is_admin').notNull().default(false),
+  tier: userTierEnum('tier').notNull().default('staff'),
+  managerId: uuid('manager_id').references((): AnyPgColumn => users.id),
   passwordHash: text('password_hash'),
   active: boolean('active').notNull().default(true),
   deactivatedAt: ts('deactivated_at'),
@@ -70,6 +74,7 @@ export const users = pgTable('users', {
   uniqueIndex('users_email_uq').on(sql`lower(${t.email})`),
   uniqueIndex('users_code_uq').on(t.employeeCode),
   index('users_department_idx').on(t.departmentId),
+  index('users_manager_idx').on(t.managerId),
 ]);
 
 export const refreshTokens = pgTable('refresh_tokens', {
@@ -393,4 +398,92 @@ export const auditLog = pgTable('audit_log', {
   index('audit_trip_idx').on(t.tripId, t.at),
   index('audit_actor_idx').on(t.actorId, t.at),
   index('audit_action_idx').on(t.action),
+]);
+
+/* ---------------- general expenses (not part of a trip) ----------------
+ * Everyday work costs any employee pays and claims back on their own, e.g. a cab when the office cab is cancelled.
+ * Kept in their own tables so trips, trip claims, budgets and exports are untouched.
+ * Each general expense is its own claim: submitted at once, verified by finance, then paid in full.
+ */
+export const generalCategoryEnum = pgEnum('general_category', [
+  'office_commute', 'local_travel', 'working_meal', 'stationery', 'internet_phone', 'parking_toll', 'team_event', 'courier', 'other',
+]);
+export const generalStatusEnum = pgEnum('general_status', ['submitted', 'query', 'verified', 'rejected', 'reimbursed']);
+
+export const generalRefCounters = pgTable('general_ref_counters', {
+  year: integer('year').primaryKey(),
+  last: integer('last').notNull().default(0),
+});
+
+export const generalExpenses = pgTable('general_expenses', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  ref: text('ref').notNull(),
+  clientId: text('client_id'),
+  userId: uuid('user_id').notNull().references(() => users.id),
+  spentAt: ts('spent_at').notNull(),
+  category: generalCategoryEnum('category').notNull(),
+  description: text('description').notNull(),
+  amountPaise: paise('amount_paise').notNull(),
+  paymentMode: paymentModeEnum('payment_mode').notNull(),
+  remarks: text('remarks'),
+  status: generalStatusEnum('status').notNull().default('submitted'),
+  approvedPaise: paise('approved_paise'),
+  approvalReason: text('approval_reason'),
+  financeRemark: text('finance_remark'),
+  verifiedBy: uuid('verified_by').references(() => users.id),
+  verifiedAt: ts('verified_at'),
+  paidPaise: paise('paid_paise'),
+  paidOn: date('paid_on', { mode: 'string' }),
+  payMode: reimbursementModeEnum('pay_mode'),
+  payReference: text('pay_reference'),
+  payNote: text('pay_note'),
+  paidBy: uuid('paid_by').references(() => users.id),
+  paidAt: ts('paid_at'),
+  deviceTime: ts('device_time'),
+  version: integer('version').notNull().default(1),
+  createdAt: ts('created_at').notNull().defaultNow(),
+  updatedAt: ts('updated_at').notNull().defaultNow(),
+  deletedAt: ts('deleted_at'),
+}, t => [
+  uniqueIndex('general_expenses_ref_uq').on(t.ref),
+  uniqueIndex('general_expenses_client_uq').on(t.userId, t.clientId),
+  index('general_expenses_user_idx').on(t.userId, t.spentAt),
+  index('general_expenses_status_idx').on(t.status),
+]);
+
+export const generalExpenseMessages = pgTable('general_expense_messages', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  clientId: text('client_id'),
+  generalExpenseId: uuid('general_expense_id').notNull().references(() => generalExpenses.id),
+  authorId: uuid('author_id').notNull().references(() => users.id),
+  side: text('side').notNull(), // 'member' | 'finance'
+  kind: messageKindEnum('kind').notNull(),
+  body: text('body').notNull(),
+  createdAt: ts('created_at').notNull().defaultNow(),
+}, t => [
+  index('general_expense_messages_expense_idx').on(t.generalExpenseId),
+  uniqueIndex('general_expense_messages_client_uq').on(t.authorId, t.clientId),
+]);
+
+export const generalExpenseFiles = pgTable('general_expense_files', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  clientId: text('client_id'),
+  generalExpenseId: uuid('general_expense_id').notNull().references(() => generalExpenses.id),
+  messageId: uuid('message_id').references(() => generalExpenseMessages.id),
+  storageKey: text('storage_key'),
+  originalName: text('original_name').notNull(),
+  mime: text('mime').notNull(),
+  sizeBytes: integer('size_bytes').notNull().default(0),
+  width: integer('width'),
+  height: integer('height'),
+  sha256: text('sha256'),
+  capturedAt: ts('captured_at'),
+  status: uploadStatusEnum('status').notNull().default('pending'),
+  uploadedBy: uuid('uploaded_by').notNull().references(() => users.id),
+  createdAt: ts('created_at').notNull().defaultNow(),
+  uploadedAt: ts('uploaded_at'),
+  deletedAt: ts('deleted_at'),
+}, t => [
+  index('general_expense_files_expense_idx').on(t.generalExpenseId),
+  uniqueIndex('general_expense_files_client_uq').on(t.uploadedBy, t.clientId),
 ]);

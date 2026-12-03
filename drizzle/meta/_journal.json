@@ -15,6 +15,20 @@
       "when": 1790256347789,
       "tag": "0001_round2",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796122970348,
+      "tag": "0002_general_expenses",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796300000000,
+      "tag": "0003_hierarchy",
+      "breakpoints": true
     }
   ]
 }

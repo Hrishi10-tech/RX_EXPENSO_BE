@@ -13,6 +13,7 @@ import { adminRouter } from './routes/admin.js';
 import { authRouter } from './routes/auth.js';
 import { exportsRouter } from './routes/exports.js';
 import { financeRouter } from './routes/finance.js';
+import { financeGeneralRouter, generalRouter } from './routes/general.js';
 import { memberRouter } from './routes/member.js';
 
 /** Raw SQL returns timestamps in PostgreSQL text form; every response carries ISO 8601 UTC instead. */
@@ -68,11 +69,13 @@ export function createApp() {
     }
   });
   const api = express.Router();
-  api.use((req, res, next) => (req.method === 'PUT' && /\/attachments\/[^/]+\/content$/.test(req.path) ? next() : express.json({ limit: '1mb' })(req, res, next)));
+  api.use((req, res, next) => (req.method === 'PUT' && /\/(attachments|general-files)\/[^/]+\/content$/.test(req.path) ? next() : express.json({ limit: '1mb' })(req, res, next)));
   api.use(authRouter);
   api.use(exportsRouter);
   api.use('/admin', adminRouter);
+  api.use('/finance/general-expenses', financeGeneralRouter);
   api.use('/finance', financeRouter);
+  api.use(generalRouter);
   api.use(memberRouter);
   app.use('/api/v1', api);
   app.use('/api', (_req, res) => { res.status(404).json({ error: { code: 'not_found', message: 'No such endpoint.' } }); });

@@ -278,6 +278,35 @@ export async function expenseView(ctx: Ctx, expenseId: string, finance = false) 
   };
 }
 
+/**
+ * My claims: every trip claim of mine in one list, with what is claimed, verified, paid and still to come.
+ * "Reimbursed" is the claim status once finance has paid it in full.
+ */
+export async function myClaims(ctx: Ctx) {
+  const uid = ctx.actor.id!;
+  const rows = await ctx.tx.select({ t: trips, m: tripMembers }).from(tripMembers).innerJoin(trips, eq(trips.id, tripMembers.tripId))
+    .where(and(eq(tripMembers.userId, uid), eq(tripMembers.joinStatus, 'accepted'))).orderBy(desc(trips.scheduledStart));
+  const items = [];
+  for (const { t, m } of rows) {
+    const totals = await claimTotals(ctx.tx, t.id, uid);
+    if (totals.count === 0) continue;
+    const last = (await ctx.tx.select({ d: sql<string | null>`max(${payments.paidOn})` }).from(payments).where(and(eq(payments.tripId, t.id), eq(payments.memberUserId, uid))))[0]?.d ?? null;
+    items.push({
+      tripId: t.id, ref: t.ref, name: t.name, tripStatus: t.status, startDate: t.scheduledStart, status: m.claimStatus, statusAt: m.claimStatusAt,
+      totalPaise: totals.totalPaise, reimbursablePaise: totals.reimbursablePaise, paidPaise: totals.paidPaise, balancePaise: totals.balancePaise,
+      rejectedPaise: totals.rejectedPaise, expenseCount: totals.count, lastPaidOn: last,
+    });
+  }
+  return {
+    items,
+    summary: {
+      claimedPaise: items.reduce((a, i) => a + i.totalPaise, 0),
+      paidPaise: items.reduce((a, i) => a + i.paidPaise, 0),
+      toBePaidPaise: items.reduce((a, i) => a + Math.max(0, i.balancePaise), 0),
+    },
+  };
+}
+
 /** My claim (M13): totals by budget source, verification progress and payments. */
 export async function myClaim(ctx: Ctx, tripId: string) {
   const uid = ctx.actor.id!;

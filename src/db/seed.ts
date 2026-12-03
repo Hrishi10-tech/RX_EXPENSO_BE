@@ -59,6 +59,14 @@ const PEOPLE: Person[] = [
   { key: 'vikram', name: 'Vikram Rao', code: 'XE4202', dept: 'Finance', finance: true },
   { key: 'farah', name: 'Farah Siddiqui', code: 'XE5301', dept: 'Administration', admin: true },
 ];
+/** The demo levels: Farah is the Super admin; each department has managers; staff report to a manager. */
+const TIERS: Record<string, { tier: 'staff' | 'manager' | 'admin' | 'super_admin'; boss?: string }> = {
+  farah: { tier: 'super_admin' },
+  rohan: { tier: 'manager' }, arjun: { tier: 'manager' },
+  karthik: { tier: 'staff', boss: 'arjun' }, priya: { tier: 'staff', boss: 'arjun' }, sneha: { tier: 'staff', boss: 'rohan' },
+  suresh: { tier: 'manager' },
+  imran: { tier: 'staff', boss: 'suresh' }, deepa: { tier: 'staff', boss: 'suresh' },
+};
 export const emailOf = (key: string) => `${key}@xelements.test`;
 
 type UserRow = typeof schema.users.$inferSelect;
@@ -69,7 +77,7 @@ const L: Record<string, string> = {};            // location ids by story key
 
 const actor = (key: string, client: Actor['client'] = 'mobile'): Actor => {
   const u = U[key];
-  return { id: u.id, name: u.name, isFinance: u.isFinance, isAdmin: u.isAdmin, departmentId: u.departmentId, client };
+  return { id: u.id, name: u.name, isFinance: u.isFinance, isAdmin: u.isAdmin, tier: u.tier, departmentId: u.departmentId, client };
 };
 const as = <R>(key: string, when: Date, fn: (ctx: Ctx) => Promise<R>, client: Actor['client'] = 'mobile') => withTx(actor(key, client), fn, when);
 const web = <R>(key: string, when: Date, fn: (ctx: Ctx) => Promise<R>) => as(key, when, fn, 'web');
@@ -332,12 +340,12 @@ function story() {
 }
 
 async function wipe() {
-  const tables = ['audit_log', 'notifications', 'exports', 'payments', 'attachments', 'expense_messages', 'expenses', 'budget_changes', 'budgets', 'locations', 'trip_members', 'trips', 'ref_counters', 'device_tokens', 'otp_codes', 'refresh_tokens', 'user_settings', 'users', 'departments'];
+  const tables = ['general_expense_files', 'general_expense_messages', 'general_expenses', 'general_ref_counters', 'audit_log', 'notifications', 'exports', 'payments', 'attachments', 'expense_messages', 'expenses', 'budget_changes', 'budgets', 'locations', 'trip_members', 'trips', 'ref_counters', 'device_tokens', 'otp_codes', 'refresh_tokens', 'user_settings', 'users', 'departments'];
   await db.execute(sql.raw(`truncate ${tables.join(', ')} restart identity cascade`));
   if (config.STORAGE_DRIVER === 'local') {
     for (const dir of [config.STORAGE_DIR]) {
       const full = path.resolve(dir);
-      for (const sub of ['receipts', 'documents', 'exports']) await fs.rm(path.join(full, sub), { recursive: true, force: true });
+      for (const sub of ['receipts', 'documents', 'exports', 'general']) await fs.rm(path.join(full, sub), { recursive: true, force: true });
     }
   }
 }
@@ -358,10 +366,15 @@ export async function seed(opts: { exports?: boolean; quiet?: boolean; tinyRecei
   for (const p of PEOPLE) {
     const [u] = await db.insert(schema.users).values({
       employeeCode: p.code, name: p.name, email: emailOf(p.key), phone: p.phone ?? null, designation: DESIGNATION[p.key] ?? null, departmentId: deptIds[p.dept],
-      isFinance: !!p.finance, isAdmin: !!p.admin, passwordHash: hash, firstMobileLoginAt: p.neverSignedIn || p.admin ? null : at(-60, '09:30'),
+      isFinance: !!p.finance, isAdmin: !!p.admin, tier: TIERS[p.key]?.tier ?? 'staff', passwordHash: hash, firstMobileLoginAt: p.neverSignedIn || p.admin ? null : at(-60, '09:30'),
       createdAt: at(-90, '10:00'), updatedAt: at(-90, '10:00'),
     }).returning();
     U[p.key] = u;
+  }
+  for (const [k, t] of Object.entries(TIERS)) {
+    if (!t.boss) continue;
+    const [u] = await db.update(schema.users).set({ managerId: U[t.boss].id }).where(eq(schema.users.id, U[k].id)).returning();
+    U[k] = u;
   }
   // References continue from where the year's register stood (the prototypes show EXP-2026-00097 onward).
   await db.insert(schema.refCounters).values({ year: Number(day(-24).slice(0, 4)), last: 96 }).onConflictDoNothing();

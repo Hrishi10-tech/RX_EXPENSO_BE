@@ -217,6 +217,8 @@ export async function dashboard(ctx: Ctx, month?: string) {
       (select min(claim_status_at) from trip_members tm where tm.join_status = 'accepted' and tm.claim_status = 'ready' and exists (select 1 from expenses e where e.trip_id = tm.trip_id and e.user_id = tm.user_id and e.deleted_at is null)) oldest_ready,
       (select count(*) from trip_members where join_status = 'accepted' and claim_status in ('verified','part_paid') ) verified_unpaid,
       (select count(*) from expenses where verification = 'query' and deleted_at is null) queries,
+      (select count(*) from general_expenses where status in ('submitted','query') and deleted_at is null) general_to_check,
+      (select count(*) from general_expenses where status = 'verified' and deleted_at is null) general_to_pay,
       (select coalesce(sum(amount_paise),0) from expenses where deleted_at is null and (spent_at at time zone 'Asia/Kolkata')::date >= ${monthStart}::date and (spent_at at time zone 'Asia/Kolkata')::date < ${monthEnd}::date) month_spend`);
   const kr = k.rows[0] as Record<string, unknown>;
   const byDept = await ctx.tx.execute(sql`select d.id, d.name, coalesce(sum(e.amount_paise),0) total, count(distinct t.id) trips
@@ -242,6 +244,8 @@ export async function dashboard(ctx: Ctx, month?: string) {
     kpis: {
       runningTrips: Number(kr.running), extendedTrips: Number(kr.extended), runningDepartments: Number(kr.departments),
       claimsReady: Number(kr.ready), oldestReadyAt: kr.oldest_ready, claimsVerifiedUnpaid: Number(kr.verified_unpaid), openQueries: Number(kr.queries), monthSpendPaise: Number(kr.month_spend),
+      // General expenses (not part of a trip) waiting for a decision or for payment, so the main page can show them.
+      generalToCheck: Number(kr.general_to_check), generalToPay: Number(kr.general_to_pay),
     },
     month: monthStart.slice(0, 7),
     spendByDepartment: byDept.rows,

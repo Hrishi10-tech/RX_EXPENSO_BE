@@ -26,7 +26,7 @@ export const sha256 = (s: string) => crypto.createHash('sha256').update(s).diges
 
 type UserRow = typeof schema.users.$inferSelect;
 export function actorFromUser(u: UserRow, client: Client): AuthUser {
-  return { id: u.id, name: u.name, email: u.email, isFinance: u.isFinance, isAdmin: u.isAdmin, departmentId: u.departmentId, client };
+  return { id: u.id, name: u.name, email: u.email, isFinance: u.isFinance, isAdmin: u.isAdmin, tier: u.tier, departmentId: u.departmentId, client };
 }
 
 /** Verifies the bearer token and loads the user fresh on every request, so deactivation bites at once (FR-ROLE-08). */
@@ -53,6 +53,12 @@ export function requireFinance(req: Request, _res: Response, next: NextFunction)
 }
 export function requireAdmin(req: Request, _res: Response, next: NextFunction) {
   if (!req.user?.isAdmin) throw forbidden('Administrators only.', 'admin_only');
+  next();
+}
+/** Admins (Super admin and Admin share one access) and managers (read-only, their own team) open the People pages. */
+export function requireManage(req: Request, _res: Response, next: NextFunction) {
+  const u = req.user;
+  if (!u?.isAdmin && u?.tier !== 'manager') throw forbidden('Administrators and managers only.', 'admin_only');
   next();
 }
 export function requireMobile(req: Request, _res: Response, next: NextFunction) {

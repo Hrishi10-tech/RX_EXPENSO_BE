@@ -52,7 +52,7 @@ export async function profile(u: UserRow) {
   const settings = (await db.select().from(userSettings).where(eq(userSettings.userId, u.id)))[0];
   return {
     id: u.id, name: u.name, email: u.email, phone: u.phone, employeeCode: u.employeeCode, designation: u.designation, departmentId: u.departmentId, departmentName: dept?.name ?? '',
-    roles: ['employee', ...(u.isFinance ? ['finance'] : []), ...(u.isAdmin ? ['admin'] : [])], isFinance: u.isFinance, isAdmin: u.isAdmin,
+    roles: ['employee', ...(u.isFinance ? ['finance'] : []), ...(u.isAdmin ? ['admin'] : [])], isFinance: u.isFinance, isAdmin: u.isAdmin, tier: u.tier,
     settings: { dailyDigest: settings?.dailyDigest ?? false, theme: settings?.theme ?? 'system', notificationPrefs: settings?.notificationPrefs ?? {} },
   };
 }
