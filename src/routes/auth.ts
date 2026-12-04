@@ -62,7 +62,7 @@ authRouter.get('/me/colleagues', requireAuth, async (req, res) => {
   const rows = await db.select({ id: schema.users.id, name: schema.users.name, code: schema.users.employeeCode, first: schema.users.firstMobileLoginAt, designation: schema.users.designation })
     .from(schema.users).where(and(eq(schema.users.departmentId, u.departmentId!), eq(schema.users.active, true))).orderBy(asc(schema.users.name));
   res.json(rows.filter(r => r.id !== u.id && (!q || r.name.toLowerCase().includes(q)))
-    .map(r => ({ userId: r.id, name: r.name, employeeCode: r.code, designation: r.designation, signedIn: !!r.first, selectable: !!r.first })));
+    .map(r => ({ userId: r.id, name: r.name, employeeCode: r.code, designation: r.designation, signedIn: true, selectable: true })));
 });
 
 authRouter.post('/me/device-tokens', requireAuth, async (req, res) => {

@@ -148,7 +148,7 @@ describe('member additions', () => {
     expect(names).toContain('Divya Raman');
     expect(names).not.toContain('Arjun Mehta');
     expect(names).not.toContain('Suresh Babu');
-    expect(r.body.find((c: { name: string }) => c.name === 'Aditi Rao').selectable).toBe(false);
+    expect(r.body.find((c: { name: string }) => c.name === 'Aditi Rao').selectable).toBe(true); // added people join at once, signed in or not
   });
 
   it('makes replies idempotent and lets a member ask about a decision', async () => {

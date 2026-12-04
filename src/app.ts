@@ -15,6 +15,7 @@ import { exportsRouter } from './routes/exports.js';
 import { financeRouter } from './routes/finance.js';
 import { financeGeneralRouter, generalRouter } from './routes/general.js';
 import { memberRouter } from './routes/member.js';
+import { approvalsRouter } from './routes/approvals.js';
 
 /** Raw SQL returns timestamps in PostgreSQL text form; every response carries ISO 8601 UTC instead. */
 const PG_TS = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?[+-]\d{2}(:\d{2})?$/;
@@ -73,6 +74,7 @@ export function createApp() {
   api.use(authRouter);
   api.use(exportsRouter);
   api.use('/admin', adminRouter);
+  api.use('/approvals', approvalsRouter);
   api.use('/finance/general-expenses', financeGeneralRouter);
   api.use('/finance', financeRouter);
   api.use(generalRouter);

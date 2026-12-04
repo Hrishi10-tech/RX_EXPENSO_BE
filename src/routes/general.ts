@@ -14,6 +14,7 @@ import { withTx } from '../lib/context.js';
 import { notFound } from '../lib/errors.js';
 import { parse, zDate, zDateTime, zId, zPaise } from '../lib/http.js';
 import { contentDisposition, storage } from '../lib/storage.js';
+import { managesUser } from '../modules/approvals/service.js';
 import * as gen from '../modules/general/service.js';
 
 const run = <T>(req: Request, fn: Parameters<typeof withTx<T>>[1]) => withTx(me(req), fn);
@@ -98,7 +99,7 @@ generalRouter.get('/general-files/:id/content', async (req, res) => {
   if (!f) throw notFound('File');
   if (!u.isFinance) {
     const g = (await db.select().from(schema.generalExpenses).where(eq(schema.generalExpenses.id, f.generalExpenseId)))[0];
-    if (!g || g.userId !== u.id) throw notFound('File');
+    if (!g || (g.userId !== u.id && !(await managesUser(u, g.userId)))) throw notFound('File');
   }
   if (f.status !== 'uploaded' || !f.storageKey) { res.status(409).json({ error: { code: 'not_uploaded', message: 'The file is still on the member’s phone.' } }); return; }
   let body = await storage.get(f.storageKey);

@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import sharp from 'sharp';
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { schema } from '../../db/client.js';
+import { startApproval, resubmitPatch } from '../approvals/service.js';
 import { audit } from '../../lib/audit.js';
 import type { Ctx } from '../../lib/context.js';
 import { badRequest, conflict, forbidden, notFound, unprocessable } from '../../lib/errors.js';
@@ -120,7 +121,9 @@ export async function createExpense(ctx: Ctx, tripId: string, input: ExpenseInpu
   }
 
   const flags = entryFlags(trip, m!, input.spentAt, ctx.now, input.deviceTime);
+  const mgrStart = ctx.actor.isAdmin ? 'approved' as const : 'awaiting' as const;
   const [e] = await ctx.tx.insert(expenses).values({
+    mgrStatus: mgrStart, mgrAt: mgrStart === 'approved' ? ctx.now : null,
     clientId: input.clientId ?? null, tripId, locationId: location.id, userId: uid, spentAt: input.spentAt, category: input.category,
     description: input.description.trim(), amountPaise: input.amountPaise, paymentMode: input.paymentMode, paidBy: input.paidBy,
     budgetSource: source, remarks: input.remarks?.trim() || null, flags, deviceTime: input.deviceTime ?? null, receivedAt: ctx.now,
@@ -133,6 +136,7 @@ export async function createExpense(ctx: Ctx, tripId: string, input: ExpenseInpu
     });
   }
   await audit(ctx, { action: 'expense.create', entity: 'expense', entityId: e.id, tripId, memberUserId: uid, after: e });
+  if (mgrStart === 'awaiting') await startApproval(ctx, { kind: 'trip', id: e.id, ref: trip.ref, amountPaise: e.amountPaise, description: e.description });
   if (m!.actualEnd) await recomputeClaim(ctx, tripId, uid); // a late entry returns a Verified claim to Ready (FR-END-06)
   const alerts = await checkBudgetAlerts(ctx, tripId);
   ctx.after.push(() => tripChanged(tripId, 'expense', { expenseId: e.id, userId: uid, private: source !== 'pool' }));
@@ -153,9 +157,10 @@ async function ownExpenseForChange(ctx: Ctx, expenseId: string, purpose: 'edit' 
   const m = (await getMember(ctx.tx, e.tripId, e.userId, true))!;
   if (claimLocked(m)) throw conflict('claim_locked', 'Your claim has been reimbursed and is locked.');
   if (trip.status === 'cancelled') throw conflict('trip_cancelled', 'This trip was cancelled.');
+  if (e.mgrStatus === 'rejected') throw conflict('expense_settled', 'Your manager did not approve this expense.');
   if (e.verification === 'verified' || e.verification === 'rejected') throw conflict('expense_settled', `Finance has already ${e.verification} this expense.`);
   // FR-EXP-04: after ending, only an expense under query can change.
-  if (m.actualEnd && e.verification !== 'query' && purpose !== 'attach') throw conflict('expense_locked', 'You ended the trip, so only expenses finance queried can change.');
+  if (m.actualEnd && e.verification !== 'query' && e.mgrStatus !== 'awaiting' && e.mgrStatus !== 'query' && purpose !== 'attach') throw conflict('expense_locked', 'You ended the trip, so only expenses finance queried can change.');
   return { e, trip, m };
 }
 
@@ -193,8 +198,11 @@ export async function updateExpense(ctx: Ctx, expenseId: string, patch: ExpenseP
   }
   if (next.spentAt) next.flags = entryFlags(trip, m, next.spentAt, ctx.now, e.deviceTime);
   if (!Object.keys(next).length) return e;
+  const resubmit = e.mgrStatus === 'query';
+  if (resubmit) Object.assign(next, resubmitPatch());
   const [u] = await ctx.tx.update(expenses).set({ ...next, updatedAt: ctx.now, version: sql`${expenses.version} + 1` }).where(eq(expenses.id, e.id)).returning();
   await audit(ctx, { action: 'expense.update', entity: 'expense', entityId: e.id, tripId: e.tripId, memberUserId: e.userId, before: Object.fromEntries(Object.keys(next).map(k => [k, (e as Record<string, unknown>)[k]])), after: next });
+  if (resubmit) await startApproval(ctx, { kind: 'trip', id: e.id, ref: trip.ref, amountPaise: u.amountPaise, description: u.description });
   if (e.verification === 'query') {
     await notifyFinance(ctx, { type: 'expense.edited', tripId: e.tripId, title: `${firstName(ctx.actor.name)} edited a queried expense`, body: `${u.description} · ${inr(u.amountPaise)}`, data: { tripId: e.tripId, expenseId: e.id, userId: e.userId } });
   }

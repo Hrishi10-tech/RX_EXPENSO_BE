@@ -1,7 +1,7 @@
 import sharp from 'sharp';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { seed } from '../src/db/seed.js';
-import { as, login } from './helpers.js';
+import { approve, as, login } from './helpers.js';
 
 let S: Awaited<ReturnType<typeof seed>>;
 let jpeg: Buffer;
@@ -100,6 +100,7 @@ describe('after the trip ends (FR-EXP-04, FR-END-06)', () => {
     const r = await imran.post(`/trips/${S.T.cath}/expenses`, { spentAt: new Date(Date.now() - 3 * 24 * 3600_000).toISOString(), category: 'cab', description: 'Missed cab bill', amountPaise: 45000, paymentMode: 'upi', paidBy: 'self', budgetSource: 'pool', attachments: [receipt()] });
     expect(r.status).toBe(201);
     expect(r.body.expense.flags).toContain('late_entry');
+    await approve('trip', r.body.expense.id); // reaches finance only once the manager approves
     const after = await imran.get(`/trips/${S.T.cath}/claim`);
     expect(after.body.status).toBe('ready');
   });

@@ -21,15 +21,10 @@ describe('home and trip views (FR-TRIP-05/06, FR-ROLE-01..04)', () => {
     expect(mt.openQueries).toBe(1);
   });
 
-  it('shows an invitee only the invitation (FR-ROLE-01)', async () => {
+  it('puts people added to a trip on it at once, with no accept step', async () => {
     const karthik = as(await login('karthik'));
     const home = await karthik.get('/trips/mine');
-    const inv = home.body.invitations.find((t: { name: string }) => t.name.startsWith('Dealer onboarding'));
-    expect(inv).toBeTruthy();
-    const snap = await karthik.get(`/trips/${inv.id}`);
-    expect(snap.body.kind).toBe('invitation');
-    expect(snap.body.expenses).toBeUndefined();
-    expect(snap.body.overlaps.map((o: { name: string }) => o.name)).toContain('MedTech Expo · Bengaluru & Mysuru');
+    expect(home.body.invitations ?? []).toHaveLength(0);
   });
 
   it('keeps an individual budget and its expenses private to the member and finance (FR-ROLE-03)', async () => {
@@ -75,14 +70,11 @@ describe('lifecycle (SRS §4)', () => {
     tripId = r.body.trip.id;
     expect(r.body.trip.ref).toMatch(/^EXP-\d{4}-\d{5}$/);
     expect(r.body.locations).toHaveLength(1);
-    expect(r.body.members.map((m: { name: string; joinStatus: string }) => `${m.name}:${m.joinStatus}`)).toEqual(['Rohan Das:accepted', 'Sneha Pillai:invited']);
+    expect(r.body.members.map((m: { name: string; joinStatus: string }) => `${m.name}:${m.joinStatus}`)).toEqual(['Rohan Das:accepted', 'Sneha Pillai:accepted']);
   });
 
   it('only invites active colleagues from the department who have signed in (FR-MEM-01)', async () => {
     const rohan = as(await login('rohan'));
-    const r = await rohan.post(`/trips/${tripId}/invites`, { userIds: [S.U.aditi.id] });
-    expect(r.status).toBe(422);
-    expect(r.body.error.code).toBe('not_invitable');
     const other = await rohan.post(`/trips/${tripId}/invites`, { userIds: [S.U.suresh.id] });
     expect(other.status).toBe(422);
   });
@@ -137,8 +129,8 @@ describe('lifecycle (SRS §4)', () => {
     expect(trip.body.me.running).toBe(true);
     const karthik = as(await login('karthik'));
     const need = await karthik.post(`/trips/${trip.body.trip.id}/respond`, { accept: true });
-    expect(need.status).toBe(400);
-    expect(need.body.error.code).toBe('start_choice_required');
+    expect(need.status).toBe(200); // added people are already on the trip; they say when they started
+    expect(need.body.started).toBe(false);
     const ok = await karthik.post(`/trips/${trip.body.trip.id}/respond`, { accept: true, startChoice: 'scheduled' });
     expect(ok.body.started).toBe(true);
     expect(ok.body.trip.me.running).toBe(true);

@@ -178,7 +178,7 @@ export async function candidates(ctx: Ctx, tripId: string, q?: string) {
   const needle = q?.trim().toLowerCase();
   return rows.filter(r => r.id !== trip.ownerId && (!needle || r.name.toLowerCase().includes(needle))).map(r => {
     const m = byUser.get(r.id);
-    return { userId: r.id, name: r.name, employeeCode: r.code, signedIn: !!r.first, status: m ? m.joinStatus : null, selectable: !!r.first && (!m || ['declined', 'withdrawn', 'expired'].includes(m.joinStatus)) };
+    return { userId: r.id, name: r.name, employeeCode: r.code, signedIn: true, status: m ? m.joinStatus : null, selectable: (!m || ['declined', 'withdrawn', 'expired'].includes(m.joinStatus)) };
   });
 }
 
@@ -192,25 +192,26 @@ export async function invite(ctx: Ctx, tripId: string, userIds: string[]) {
   const people = await ctx.tx.select().from(users).where(inArray(users.id, ids));
   const bad = ids.filter(id => {
     const u = people.find(p => p.id === id);
-    return !u || !u.active || u.departmentId !== trip.departmentId || !u.firstMobileLoginAt;
+    return !u || !u.active || u.departmentId !== trip.departmentId;
   });
-  if (bad.length) throw unprocessable('not_invitable', 'Only active colleagues from the trip’s department who have signed in can be invited.', { userIds: bad });
+  if (bad.length) throw unprocessable('not_invitable', 'Only active colleagues from the trip’s department can be added.', { userIds: bad });
   const existing = await getMembers(ctx.tx, tripId);
   const invited: string[] = [];
   for (const id of ids) {
     const m = existing.find(x => x.userId === id);
     if (m && (m.joinStatus === 'accepted' || m.joinStatus === 'invited')) continue;
+    // People added to a trip join it at once; there is no accept step.
     if (m) {
-      await ctx.tx.update(tripMembers).set({ joinStatus: 'invited', invitedBy: ctx.actor.id, invitedAt: ctx.now, respondedAt: null, inviteRemindedAt: null, actualStart: null, startMethod: null, actualEnd: null, endMethod: null, leftAt: null, claimStatus: 'open', updatedAt: ctx.now }).where(eq(tripMembers.id, m.id));
+      await ctx.tx.update(tripMembers).set({ joinStatus: 'accepted', invitedBy: ctx.actor.id, invitedAt: ctx.now, respondedAt: ctx.now, inviteRemindedAt: null, actualStart: null, startMethod: null, actualEnd: null, endMethod: null, leftAt: null, claimStatus: 'open', updatedAt: ctx.now }).where(eq(tripMembers.id, m.id));
     } else {
-      await ctx.tx.insert(tripMembers).values({ tripId, userId: id, role: 'member', joinStatus: 'invited', invitedBy: ctx.actor.id, invitedAt: ctx.now });
+      await ctx.tx.insert(tripMembers).values({ tripId, userId: id, role: 'member', joinStatus: 'accepted', invitedBy: ctx.actor.id, invitedAt: ctx.now, respondedAt: ctx.now });
     }
     invited.push(id);
     await audit(ctx, { action: 'member.invite', entity: 'member', tripId, memberUserId: id, meta: { reinvite: !!m } });
   }
   await notify(ctx, invited, {
-    type: 'join.request', tripId, title: `${firstName(ctx.actor.name)} invited you to ${trip.name}`,
-    body: `${istLabel(trip.scheduledStart)} to ${istLabel(trip.tentativeEnd)} · ${trip.primaryCity}`, data: { tripId },
+    type: 'member.joined', tripId, title: `${firstName(ctx.actor.name)} added you to ${trip.name}`,
+    body: `${istLabel(trip.scheduledStart)} to ${istLabel(trip.tentativeEnd)} · ${trip.primaryCity}. You are on this trip; start it when it begins.`, data: { tripId },
   });
   ctx.after.push(() => tripChanged(tripId, 'members'));
   return invited;
@@ -239,6 +240,18 @@ export async function overlappingTrips(ctx: Ctx, userId: string, trip: Trip) {
 export async function respond(ctx: Ctx, tripId: string, accept: boolean, startChoice?: 'scheduled' | 'now', deviceTime?: Date) {
   const trip = await getTrip(ctx.tx, tripId, true);
   const m = await getMember(ctx.tx, tripId, ctx.actor.id!, true);
+  // Added people are already on the trip; an old app answering a request just gets the current state back.
+  if (m && m.joinStatus === 'accepted') {
+    const late = accept && !m.actualStart && ctx.now.getTime() >= trip.scheduledStart.getTime() && !!startChoice;
+    if (late) {
+      const at = startChoice === 'scheduled' ? trip.scheduledStart : (deviceTime ?? ctx.now);
+      await ctx.tx.update(tripMembers).set({ actualStart: at, startMethod: 'manual', startDeviceTime: deviceTime ?? null, startReceivedAt: ctx.now, startBackdated: startChoice === 'scheduled', updatedAt: ctx.now }).where(eq(tripMembers.id, m.id));
+      if (trip.status === 'scheduled') await ctx.tx.update(trips).set({ status: 'active', firstStartAt: trip.firstStartAt ?? at, updatedAt: ctx.now }).where(eq(trips.id, tripId));
+      await audit(ctx, { action: 'member.start', entity: 'member', tripId, memberUserId: m.userId, meta: { method: 'manual', lateJoin: true, backdated: startChoice === 'scheduled', at } });
+      ctx.after.push(() => tripChanged(tripId, 'members'));
+    }
+    return { status: 'accepted' as const, started: late };
+  }
   if (!m || m.joinStatus !== 'invited') {
     throw conflict('request_closed', m?.joinStatus === 'withdrawn' ? 'The owner withdrew this request.' : m?.joinStatus === 'expired' ? 'This request expired when the trip closed.' : 'This request is no longer open.', { status: m?.joinStatus ?? null, tripStatus: trip.status });
   }

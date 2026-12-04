@@ -124,7 +124,7 @@ export async function claimTotals(q: Q, tripId: string, userId: string): Promise
     pending: sql<number>`count(*) filter (where ${expenses.verification} = 'pending')`,
     // The outer column is written out in full: inside the subquery a bare "id" would resolve to the attachment's own id.
     missing: sql<number>`count(*) filter (where ${expenses.paidBy} = 'self' and not exists (select 1 from attachments a where a.expense_id = "expenses"."id" and a.kind = 'receipt' and a.deleted_at is null and a.status = 'uploaded'))`,
-  }).from(expenses).where(and(eq(expenses.tripId, tripId), eq(expenses.userId, userId), notDeleted));
+  }).from(expenses).where(and(eq(expenses.tripId, tripId), eq(expenses.userId, userId), notDeleted, eq(expenses.mgrStatus, 'approved')));
   const x = r[0]!;
   const paid = await q.select({ s: sql<number>`coalesce(sum(${payments.amountPaise}), 0)` }).from(payments)
     .where(and(eq(payments.tripId, tripId), eq(payments.memberUserId, userId)));

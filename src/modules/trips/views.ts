@@ -45,7 +45,7 @@ export function expenseDto(e: Expense, o: { viewerId: string | null; finance: bo
     id: e.id, clientId: mine ? e.clientId : null, tripId: e.tripId, locationId: e.locationId, userId: e.userId, userName: o.names.get(e.userId)?.name ?? '',
     isMine: mine, spentAt: e.spentAt, category: e.category, description: e.description, amountPaise: e.amountPaise,
     paymentMode: e.paymentMode, paidBy: e.paidBy, budgetSource: e.budgetSource, needsBudgetChoice: mine ? e.needsBudgetChoice : false,
-    remarks: privileged ? e.remarks : null, verification: e.verification, approvedPaise: e.approvedPaise,
+    remarks: privileged ? e.remarks : null, verification: e.verification, mgrStatus: e.mgrStatus, mgrRemark: privileged ? e.mgrRemark : null, approvedPaise: e.approvedPaise,
     approvalReason: privileged ? e.approvalReason : null, financeRemark: privileged ? e.financeRemark : null,
     flags: privileged ? e.flags : [], messageCount: privileged ? o.messages ?? 0 : 0,
     attachments: o.files.filter(f => privileged || f.kind === 'receipt').map(attachmentDto),
@@ -274,7 +274,7 @@ export async function expenseView(ctx: Ctx, expenseId: string, finance = false) 
     trip: { id: trip.id, ref: trip.ref, name: trip.name, status: trip.status },
     thread: thread.map(({ m, name }) => ({ id: m.id, side: m.side, kind: m.kind, body: m.body, authorId: m.authorId, authorName: name, createdAt: m.createdAt, attachments: files.filter(f => f.messageId === m.id).map(attachmentDto) })),
     history: history.map(h => ({ at: h.at, action: h.action, actor: h.actorLabel, before: h.before, after: h.after })),
-    canEdit: e.userId === uid && !['verified', 'rejected'].includes(e.verification) && member?.claimStatus !== 'reimbursed' && (!member?.actualEnd || e.verification === 'query'),
+    canEdit: e.userId === uid && e.mgrStatus !== 'rejected' && !['verified', 'rejected'].includes(e.verification) && member?.claimStatus !== 'reimbursed' && (!member?.actualEnd || e.verification === 'query' || e.mgrStatus === 'awaiting' || e.mgrStatus === 'query'),
   };
 }
 

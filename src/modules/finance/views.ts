@@ -98,7 +98,7 @@ function memberRow(m: typeof tripMembers.$inferSelect, trip: typeof trips.$infer
 export async function financeTrip(ctx: Ctx, tripId: string) {
   const trip = await getTrip(ctx.tx, tripId);
   const ms = await getMembers(ctx.tx, tripId);
-  const exps = await ctx.tx.select().from(expenses).where(and(eq(expenses.tripId, tripId), notDeleted)).orderBy(desc(expenses.spentAt));
+  const exps = await ctx.tx.select().from(expenses).where(and(eq(expenses.tripId, tripId), notDeleted, eq(expenses.mgrStatus, 'approved'))).orderBy(desc(expenses.spentAt));
   const owner = (await ctx.tx.select().from(users).where(eq(users.id, trip.ownerId)))[0];
   const names = await userNames(ctx.tx, [...ms.map(m => m.userId), ...exps.map(e => e.userId), trip.ownerId]);
   const files = await attachmentsFor(ctx.tx, exps.map(e => e.id));
@@ -157,7 +157,7 @@ export async function claimsQueue(ctx: Ctx, f: { status?: string; q?: string; de
   for (const { m, t, u, d } of rows) {
     const tot = await claimTotals(ctx.tx, t.id, m.userId);
     if (tot.count === 0) continue;
-    const flagged = await ctx.tx.select({ c: sql<number>`count(*)` }).from(expenses).where(and(eq(expenses.tripId, t.id), eq(expenses.userId, m.userId), notDeleted, sql`cardinality(${expenses.flags}) > 0`));
+    const flagged = await ctx.tx.select({ c: sql<number>`count(*)` }).from(expenses).where(and(eq(expenses.tripId, t.id), eq(expenses.userId, m.userId), notDeleted, eq(expenses.mgrStatus, 'approved'), sql`cardinality(${expenses.flags}) > 0`));
     out.push({
       tripId: t.id, ref: t.ref, tripName: t.name, tripStatus: t.status, departmentName: d.name, userId: u.id, name: u.name, employeeCode: u.employeeCode,
       status: m.claimStatus, since: m.claimStatusAt, waitingMs: ctx.now.getTime() - m.claimStatusAt.getTime(), totals: tot, flagged: Number(flagged[0].c),
@@ -174,7 +174,7 @@ export async function claimReview(ctx: Ctx, tripId: string, userId: string) {
   const m = await getMember(ctx.tx, tripId, userId);
   if (!isAccepted(m)) throw notFound('Claim');
   const u = (await ctx.tx.select().from(users).where(eq(users.id, userId)))[0];
-  const exps = await ctx.tx.select().from(expenses).where(and(eq(expenses.tripId, tripId), eq(expenses.userId, userId), notDeleted)).orderBy(asc(expenses.spentAt));
+  const exps = await ctx.tx.select().from(expenses).where(and(eq(expenses.tripId, tripId), eq(expenses.userId, userId), notDeleted, eq(expenses.mgrStatus, 'approved'))).orderBy(asc(expenses.spentAt));
   const names = await userNames(ctx.tx, [userId, trip.ownerId]);
   const files = await attachmentsFor(ctx.tx, exps.map(e => e.id));
   const thread = exps.length ? await ctx.tx.select({ m: expenseMessages, name: users.name }).from(expenseMessages).innerJoin(users, eq(users.id, expenseMessages.authorId)).where(inArray(expenseMessages.expenseId, exps.map(e => e.id))).orderBy(asc(expenseMessages.createdAt)) : [];
@@ -213,17 +213,17 @@ export async function dashboard(ctx: Ctx, month?: string) {
       (select count(*) from trips where status in ('active','extended')) running,
       (select count(*) from trips where status = 'extended') extended,
       (select count(distinct department_id) from trips where status in ('active','extended')) departments,
-      (select count(*) from trip_members tm where tm.join_status = 'accepted' and tm.claim_status = 'ready' and exists (select 1 from expenses e where e.trip_id = tm.trip_id and e.user_id = tm.user_id and e.deleted_at is null)) ready,
-      (select min(claim_status_at) from trip_members tm where tm.join_status = 'accepted' and tm.claim_status = 'ready' and exists (select 1 from expenses e where e.trip_id = tm.trip_id and e.user_id = tm.user_id and e.deleted_at is null)) oldest_ready,
+      (select count(*) from trip_members tm where tm.join_status = 'accepted' and tm.claim_status = 'ready' and exists (select 1 from expenses e where e.trip_id = tm.trip_id and e.user_id = tm.user_id and e.deleted_at is null and e.mgr_status = 'approved')) ready,
+      (select min(claim_status_at) from trip_members tm where tm.join_status = 'accepted' and tm.claim_status = 'ready' and exists (select 1 from expenses e where e.trip_id = tm.trip_id and e.user_id = tm.user_id and e.deleted_at is null and e.mgr_status = 'approved')) oldest_ready,
       (select count(*) from trip_members where join_status = 'accepted' and claim_status in ('verified','part_paid') ) verified_unpaid,
-      (select count(*) from expenses where verification = 'query' and deleted_at is null) queries,
-      (select count(*) from general_expenses where status in ('submitted','query') and deleted_at is null) general_to_check,
-      (select count(*) from general_expenses where status = 'verified' and deleted_at is null) general_to_pay,
-      (select coalesce(sum(amount_paise),0) from expenses where deleted_at is null and (spent_at at time zone 'Asia/Kolkata')::date >= ${monthStart}::date and (spent_at at time zone 'Asia/Kolkata')::date < ${monthEnd}::date) month_spend`);
+      (select count(*) from expenses where verification = 'query' and deleted_at is null and mgr_status = 'approved') queries,
+      (select count(*) from general_expenses where status in ('submitted','query') and deleted_at is null and mgr_status = 'approved') general_to_check,
+      (select count(*) from general_expenses where status = 'verified' and deleted_at is null and mgr_status = 'approved') general_to_pay,
+      (select coalesce(sum(amount_paise),0) from expenses where deleted_at is null and mgr_status = 'approved' and (spent_at at time zone 'Asia/Kolkata')::date >= ${monthStart}::date and (spent_at at time zone 'Asia/Kolkata')::date < ${monthEnd}::date) month_spend`);
   const kr = k.rows[0] as Record<string, unknown>;
   const byDept = await ctx.tx.execute(sql`select d.id, d.name, coalesce(sum(e.amount_paise),0) total, count(distinct t.id) trips
     from expenses e join trips t on t.id = e.trip_id join departments d on d.id = t.department_id
-    where e.deleted_at is null and (e.spent_at at time zone 'Asia/Kolkata')::date >= ${monthStart}::date and (e.spent_at at time zone 'Asia/Kolkata')::date < ${monthEnd}::date
+    where e.deleted_at is null and e.mgr_status = 'approved' and (e.spent_at at time zone 'Asia/Kolkata')::date >= ${monthStart}::date and (e.spent_at at time zone 'Asia/Kolkata')::date < ${monthEnd}::date
     group by d.id, d.name order by total desc`);
   const running = await tripList(ctx, { status: ['active', 'extended'], pageSize: 8 });
   const attention = await ctx.tx.execute(sql`

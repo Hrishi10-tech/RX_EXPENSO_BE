@@ -31,3 +31,9 @@ export function as(s: Session) {
     raw: (method: 'put' | 'get', u: string) => h(api()[method](`/api/v1${u}`)),
   };
 }
+
+/** Tests that need an expense in front of finance: a Super admin approves it first. */
+export async function approve(kind: 'trip' | 'general', id: string) {
+  const r = await as(await login('farah')).post(`/approvals/${kind}/${id}/decision`, { decision: 'approve' });
+  if (r.status !== 200) throw new Error(`approve failed: ${r.status} ${JSON.stringify(r.body)}`);
+}

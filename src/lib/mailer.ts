@@ -1,6 +1,7 @@
 /**
  * Outgoing email: one-time sign-in codes (M01·a, W01), the app link (W10) and the finance daily digest (FR-NOT-05).
- * Configure SMTP_URL (for example smtps://user:pass@smtp.example.com:465). Without it, messages go to the server log,
+ * Configure RESEND_API_KEY (sends over HTTPS, so it works where a host blocks SMTP ports, as Railway's trial does) or
+ * SMTP_URL (for example smtps://user:pass@smtp.example.com:465). Without either, messages go to the server log,
  * which is what development and tests want.
  */
 import nodemailer, { type Transporter } from 'nodemailer';
@@ -19,6 +20,20 @@ export const outbox: Mail[] = []; // the last messages, for tests and the dev lo
 export async function sendMail(m: Mail): Promise<{ delivered: boolean }> {
   outbox.push(m);
   if (outbox.length > 50) outbox.shift();
+  if (config.RESEND_API_KEY) {
+    try {
+      const r = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${config.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: config.MAIL_FROM, to: [m.to], subject: m.subject, text: m.text, ...(m.html ? { html: m.html } : {}) }),
+      });
+      if (!r.ok) throw new Error(`Resend answered ${r.status}: ${(await r.text()).slice(0, 200)}`);
+      return { delivered: true };
+    } catch (e) {
+      log.error({ err: e, to: m.to, subject: m.subject }, 'email failed');
+      return { delivered: false };
+    }
+  }
   const t = getTransport();
   if (!t) {
     log.info({ to: m.to, subject: m.subject }, 'email (SMTP not configured; logged only)');

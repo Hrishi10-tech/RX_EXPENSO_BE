@@ -20,6 +20,7 @@ import { emitToFinance, emitToUserClient } from '../../lib/realtime.js';
 import { storage } from '../../lib/storage.js';
 import { istDate, minutes } from '../../lib/time.js';
 import { firstName, userNames } from '../domain.js';
+import { resubmitPatch, startApproval } from '../approvals/service.js';
 import { extFor } from '../expenses/service.js';
 
 const { generalExpenses: ge, generalExpenseFiles: files, generalExpenseMessages: msgs, users, departments } = schema;
@@ -78,6 +79,7 @@ async function getGeneral(ctx: Ctx, id: string, lock = false) {
 async function ownForChange(ctx: Ctx, id: string) {
   const g = await getGeneral(ctx, id, true);
   if (g.userId !== ctx.actor.id) throw forbidden('You can change only your own expenses.', 'not_owner');
+  if (g.mgrStatus === 'rejected') throw conflict('decided', 'Your manager did not approve this expense.');
   if (g.status !== 'submitted' && g.status !== 'query') throw conflict('decided', g.status === 'reimbursed' ? 'This expense is reimbursed and locked.' : 'Finance has already decided on this expense.');
   return g;
 }
@@ -110,14 +112,17 @@ export async function createGeneral(ctx: Ctx, input: GeneralInput) {
     if (dups.length) throw conflict('possible_duplicate', 'This may already be claimed.', dups);
   }
 
+  const mgrStart = ctx.actor.isAdmin ? 'approved' as const : 'awaiting' as const;
   const [g] = await ctx.tx.insert(ge).values({
+    mgrStatus: mgrStart, mgrAt: mgrStart === 'approved' ? ctx.now : null,
     ref: await nextRef(ctx), clientId: input.clientId ?? null, userId: uid, spentAt: input.spentAt, category: input.category,
     description: input.description.trim(), amountPaise: input.amountPaise, paymentMode: input.paymentMode, remarks: input.remarks?.trim() || null,
     deviceTime: input.deviceTime ?? null, createdAt: ctx.now, updatedAt: ctx.now,
   }).returning();
   for (const a of input.attachments) await insertFile(ctx, g.id, a);
   await audit(ctx, { action: 'general.create', entity: 'general_expense', entityId: g.id, memberUserId: uid, after: g });
-  await notifyFinance(ctx, {
+  if (mgrStart === 'awaiting') await startApproval(ctx, { kind: 'general', id: g.id, ref: g.ref, amountPaise: g.amountPaise, description: g.description });
+  else await notifyFinance(ctx, {
     type: 'general.submitted', title: `${firstName(ctx.actor.name)} submitted a general expense`,
     body: `${g.ref} · ${GENERAL_CATEGORY_LABEL[g.category]} · ${inr(g.amountPaise)}: ${g.description}`, data: { generalExpenseId: g.id, userId: uid },
   }, [uid]);
@@ -152,7 +157,9 @@ export async function updateGeneral(ctx: Ctx, id: string, patch: GeneralPatch) {
     remarks: patch.remarks === undefined ? g.remarks : patch.remarks?.trim() || null,
   };
   validate({ description: next.description, spentAt: next.spentAt }, ctx.now, false);
-  const [u] = await ctx.tx.update(ge).set({ ...next, updatedAt: ctx.now, version: sql`${ge.version} + 1` }).where(eq(ge.id, g.id)).returning();
+  const resubmit = g.mgrStatus === 'query';
+  const [u] = await ctx.tx.update(ge).set({ ...next, ...(resubmit ? resubmitPatch() : {}), updatedAt: ctx.now, version: sql`${ge.version} + 1` }).where(eq(ge.id, g.id)).returning();
+  if (resubmit) await startApproval(ctx, { kind: 'general', id: u.id, ref: u.ref, amountPaise: u.amountPaise, description: u.description });
   await audit(ctx, { action: 'general.update', entity: 'general_expense', entityId: g.id, memberUserId: g.userId, before: g, after: u });
   changed(ctx, u, 'update');
   return u;
@@ -254,10 +261,10 @@ export function generalDto(g: General, extra: { fileCount?: number; pendingFiles
     id: g.id, ref: g.ref, clientId: g.clientId, userId: g.userId, spentAt: g.spentAt, category: g.category, categoryLabel: GENERAL_CATEGORY_LABEL[g.category],
     description: g.description, amountPaise: g.amountPaise, paymentMode: g.paymentMode, remarks: g.remarks, status: g.status,
     approvedPaise: g.approvedPaise, payablePaise: g.status === 'verified' || g.status === 'reimbursed' ? (g.approvedPaise ?? g.amountPaise) : g.status === 'rejected' ? 0 : null,
-    approvalReason: g.approvalReason, financeRemark: g.financeRemark, verifiedAt: g.verifiedAt,
+    mgrStatus: g.mgrStatus, mgrRemark: g.mgrRemark, approvalReason: g.approvalReason, financeRemark: g.financeRemark, verifiedAt: g.verifiedAt,
     payment: g.paidAt ? { amountPaise: g.paidPaise, paidOn: g.paidOn, mode: g.payMode, reference: g.payReference, note: g.payNote, recordedAt: g.paidAt } : null,
     version: g.version, createdAt: g.createdAt, updatedAt: g.updatedAt,
-    editable: g.status === 'submitted' || g.status === 'query',
+    editable: (g.status === 'submitted' || g.status === 'query') && g.mgrStatus !== 'rejected',
     ...extra,
   };
 }
@@ -319,7 +326,7 @@ export async function financeList(ctx: Ctx, f: FinanceListFilter) {
   const statuses = f.status ? f.status.split(',').filter((s): s is General['status'] => (GENERAL_STATUSES as readonly string[]).includes(s)) : [];
   const cats = f.category ? f.category.split(',').filter((s): s is General['category'] => (GENERAL_CATEGORIES as readonly string[]).includes(s)) : [];
   const like = f.q?.trim() ? `%${f.q.trim()}%` : null;
-  const where = and(notDeleted,
+  const where = and(notDeleted, eq(ge.mgrStatus, 'approved'),
     statuses.length ? inArray(ge.status, statuses) : sql`true`,
     cats.length ? inArray(ge.category, cats) : sql`true`,
     f.userId ? eq(ge.userId, f.userId) : sql`true`,
@@ -340,6 +347,7 @@ export async function financeList(ctx: Ctx, f: FinanceListFilter) {
 
 async function forDecision(ctx: Ctx, id: string, version: number) {
   const g = await getGeneral(ctx, id, true);
+  if (g.mgrStatus !== 'approved') throw conflict('not_approved', 'The manager has not approved this expense yet.');
   if (g.userId === ctx.actor.id) throw forbidden('This is your own claim. Another finance user must decide it.', 'own_claim');
   if (g.status === 'reimbursed') throw conflict('claim_locked', 'This expense is reimbursed and locked.');
   if (g.version !== version) throw conflict('stale_version', 'The member changed this expense while you were reviewing it. Review the new version.', { currentVersion: g.version, updatedAt: g.updatedAt });
@@ -408,6 +416,7 @@ export interface GeneralPayment { amountPaise: number; paidOn: string; mode: 'ba
 /** Pay a verified expense in full (the approved amount). The expense is then Reimbursed and locked. */
 export async function payGeneral(ctx: Ctx, id: string, p: GeneralPayment) {
   const g = await getGeneral(ctx, id, true);
+  if (g.mgrStatus !== 'approved') throw conflict('not_approved', 'The manager has not approved this expense yet.');
   if (g.userId === ctx.actor.id) throw forbidden('This is your own claim. Another finance user must record it.', 'own_claim');
   if (g.status === 'reimbursed') throw conflict('claim_locked', 'This expense is already reimbursed.');
   if (g.status !== 'verified') throw conflict('claim_not_verified', 'Verify the expense before recording a payment.');

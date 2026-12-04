@@ -17,6 +17,7 @@ import * as ex from '../modules/expenses/service.js';
 import * as loc from '../modules/locations/service.js';
 import * as trips from '../modules/trips/service.js';
 import { timeline } from '../modules/trips/timeline.js';
+import { managesUser } from '../modules/approvals/service.js';
 import * as views from '../modules/trips/views.js';
 
 export const memberRouter = Router();
@@ -48,6 +49,7 @@ memberRouter.get('/me/claims', async (req, res) => { res.json(await run(req, ctx
 
 memberRouter.post('/trips', async (req, res) => {
   const b = parse(zTripBase.extend({ clientId: z.string().max(64).nullish(), inviteeIds: z.array(zId).max(50).optional(), createdOffline: z.boolean().optional() }), req.body);
+  if (me(req).isFinance) throw forbidden('Finance users cannot create trips.', 'finance_no_trips');
   const trip = await run(req, ctx => trips.createTrip(ctx, b));
   res.status(201).json(await run(req, ctx => views.tripSnapshot(ctx, trip.id)));
 });
@@ -223,7 +225,8 @@ memberRouter.get('/attachments/:id/content', async (req, res) => {
     else {
       const e = a.expenseId ? (await db.select().from(schema.expenses).where(eq(schema.expenses.id, a.expenseId)))[0] : undefined;
       const m = await getMember(db, a.tripId, u.id);
-      if (!e || !isAccepted(m) || (e.userId !== u.id && e.budgetSource !== 'pool')) throw notFound('File');
+      const approver = !!e && await managesUser(u, e.userId);
+      if (!approver && (!e || !isAccepted(m) || (e.userId !== u.id && e.budgetSource !== 'pool'))) throw notFound('File');
     }
   }
   if (a.status !== 'uploaded' || !a.storageKey) { res.status(409).json({ error: { code: 'not_uploaded', message: 'The file is still on the member’s phone.' } }); return; }

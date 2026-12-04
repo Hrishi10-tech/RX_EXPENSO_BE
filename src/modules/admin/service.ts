@@ -29,7 +29,10 @@ const isAdminTier = (t: Tier) => t === 'admin' || t === 'super_admin';
 
 /** Staff report to a manager of the same department; nobody else has a boss. */
 async function checkBoss(ctx: Ctx, tier: Tier, departmentId: string, managerId: string | null | undefined) {
-  if (!managerId) return null;
+  if (!managerId) {
+    if (tier === 'staff') throw badRequest('validation', 'Pick the reporting manager for this staff member.', [{ field: 'managerId', message: 'Pick a reporting manager.' }]);
+    return null;
+  }
   if (tier !== 'staff') throw badRequest('validation', 'Only staff report to a manager.', [{ field: 'managerId', message: 'Only staff report to a manager.' }]);
   const b = (await ctx.tx.select().from(users).where(eq(users.id, managerId)))[0];
   if (!b || !b.active || b.departmentId !== departmentId || b.tier !== 'manager') {

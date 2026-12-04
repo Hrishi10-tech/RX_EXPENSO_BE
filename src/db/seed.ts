@@ -124,6 +124,8 @@ async function addExpense(x: Exp) {
     confirmDuplicate: true, deviceTime: loggedAt,
   }));
   E[x.key] = r.expense.id;
+  // Demo history was approved by managers long ago; only expenses added after the seed wait for approval.
+  await db.update(schema.expenses).set({ mgrStatus: 'approved', mgrAt: loggedAt }).where(eq(schema.expenses.id, r.expense.id));
   if (!x.pendingUpload) {
     for (let i = 0; i < r.uploads.length; i++) {
       await as(x.who, plus(loggedAt, 1), ctx => ex.uploadContent(ctx, r.uploads[i].attachmentId, files[i], 'image/jpeg'));

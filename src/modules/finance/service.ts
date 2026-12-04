@@ -214,6 +214,7 @@ async function expenseForDecision(ctx: Ctx, expenseId: string, version: number) 
   const e = (await ctx.tx.select().from(expenses).where(and(eq(expenses.id, expenseId), notDeleted)).for('update'))[0];
   if (!e) throw notFound('Expense');
   if (e.userId === ctx.actor.id) throw forbidden('This is your own claim. Another finance user must verify it.', 'own_claim');
+  if (e.mgrStatus !== 'approved') throw conflict('not_approved', 'The manager has not approved this expense yet.');
   const m = (await getMember(ctx.tx, e.tripId, e.userId))!;
   if (claimLocked(m)) throw conflict('claim_locked', 'The claim is reimbursed and locked. Reopen it with a reason to make a correction.');
   if (e.version !== version) {

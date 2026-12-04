@@ -16,6 +16,7 @@ export const tripTypeEnum = pgEnum('trip_type', ['same_day', 'multi_day']);
 export const tripPurposeEnum = pgEnum('trip_purpose', ['client_meeting', 'conference', 'training', 'audit', 'installation', 'other']);
 export const tripStatusEnum = pgEnum('trip_status', ['scheduled', 'active', 'extended', 'closed', 'cancelled']);
 /** Super admin and Admin share one access (isAdmin); each department has managers, and staff report to a manager. */
+export const mgrStatusEnum = pgEnum('mgr_status', ['awaiting', 'approved', 'query', 'rejected']);
 export const userTierEnum = pgEnum('user_tier', ['staff', 'manager', 'admin', 'super_admin']);
 export const memberRoleEnum = pgEnum('member_role', ['owner', 'member']);
 export const joinStatusEnum = pgEnum('join_status', ['invited', 'accepted', 'declined', 'withdrawn', 'expired']);
@@ -261,6 +262,11 @@ export const expenses = pgTable('expenses', {
   needsBudgetChoice: boolean('needs_budget_choice').notNull().default(false),
   remarks: text('remarks'),
   verification: verificationEnum('verification').notNull().default('pending'),
+  /** Manager step before finance sees the expense: awaiting, approved, query (sent back) or rejected. */
+  mgrStatus: mgrStatusEnum('mgr_status').notNull().default('approved'),
+  mgrBy: uuid('mgr_by'),
+  mgrAt: ts('mgr_at'),
+  mgrRemark: text('mgr_remark'),
   approvedPaise: paise('approved_paise'),
   approvalReason: text('approval_reason'),
   financeRemark: text('finance_remark'),
@@ -427,6 +433,10 @@ export const generalExpenses = pgTable('general_expenses', {
   paymentMode: paymentModeEnum('payment_mode').notNull(),
   remarks: text('remarks'),
   status: generalStatusEnum('status').notNull().default('submitted'),
+  mgrStatus: mgrStatusEnum('mgr_status').notNull().default('approved'),
+  mgrBy: uuid('mgr_by'),
+  mgrAt: ts('mgr_at'),
+  mgrRemark: text('mgr_remark'),
   approvedPaise: paise('approved_paise'),
   approvalReason: text('approval_reason'),
   financeRemark: text('finance_remark'),

@@ -21,6 +21,7 @@ const schema = z.object({
   MAX_UPLOAD_MB: z.coerce.number().default(20),
   /** Outgoing mail (one-time codes, app links, the daily digest). Unset: messages are written to the log instead. */
   SMTP_URL: z.string().optional(),
+  RESEND_API_KEY: z.string().optional(),
   MAIL_FROM: z.string().default('Expenso <no-reply@expenso.local>'),
   /** Where people get the mobile app, for "Send app link" (W10). */
   APP_DOWNLOAD_URL: z.string().default('https://expenso.example/app'),
