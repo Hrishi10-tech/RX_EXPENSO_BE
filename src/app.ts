@@ -6,9 +6,11 @@ import compression from 'compression';
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
+import { pinoHttp } from 'pino-http';
 import { config } from './config.js';
 import { pool } from './db/client.js';
 import { errorHandler } from './lib/http.js';
+import { log } from './lib/logger.js';
 import { adminRouter } from './routes/admin.js';
 import { authRouter } from './routes/auth.js';
 import { exportsRouter } from './routes/exports.js';
@@ -58,6 +60,17 @@ export function createApp() {
   }));
   app.use(cors({ origin: config.WEB_ORIGIN.split(',').map(s => s.trim()), credentials: true, exposedHeaders: ['Content-Disposition'] }));
   app.use(compression());
+  // One log line per request: which route was hit, by whom, the status and how long it took.
+  app.use(pinoHttp({
+    logger: log,
+    customLogLevel: (_req, res, err) => (err || res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info'),
+    customSuccessMessage: (req, res, ms) => `${req.method} ${req.originalUrl ?? req.url} -> ${res.statusCode} (${Math.round(ms)}ms)`,
+    customErrorMessage: (req, res, err) => `${req.method} ${req.originalUrl ?? req.url} -> ${res.statusCode} failed: ${err.message}`,
+    serializers: {
+      req: req => ({ method: req.method, url: req.url }),
+      res: res => ({ statusCode: res.statusCode }),
+    },
+  }));
   app.get('/api/v1/health', (_req, res) => { res.json({ ok: true, time: new Date().toISOString(), version: '0.1.0' }); });
   // Confirms PostgreSQL answers too; 503 when it doesn't, so a host's health check can tell the two apart.
   app.get('/api/v1/health/db', async (_req, res) => {

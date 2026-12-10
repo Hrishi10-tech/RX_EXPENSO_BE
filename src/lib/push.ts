@@ -1,9 +1,8 @@
-import { eq, inArray } from 'drizzle-orm';
 import { config } from '../config.js';
-import { db, schema } from '../db/client.js';
+import { db, type Q } from '../db/client.js';
 import { log } from './logger.js';
 
-type NotificationRow = typeof schema.notifications.$inferSelect;
+type NotificationRow = NonNullable<Awaited<ReturnType<Q['notification']['findFirst']>>>;
 
 /**
  * Push through FCM (Android and, via APNs, iOS) when a Firebase service account is configured (FR-NOT-01).
@@ -32,7 +31,7 @@ export async function sendPush(rows: NotificationRow[]) {
   const m = await messaging();
   if (!m || !rows.length) return;
   const userIds = [...new Set(rows.map(r => r.userId))];
-  const tokens = await db.select().from(schema.deviceTokens).where(inArray(schema.deviceTokens.userId, userIds));
+  const tokens = await db.deviceToken.findMany({ where: { userId: { in: userIds } } });
   for (const r of rows) {
     const t = tokens.filter(x => x.userId === r.userId && x.platform !== 'web').map(x => x.token);
     if (!t.length || r.channel === 'web') continue;
@@ -41,6 +40,6 @@ export async function sendPush(rows: NotificationRow[]) {
       notification: { title: r.title, body: r.sensitive ? 'Open Expenso to see the details.' : r.body },
       data: { notificationId: r.id, type: r.type, tripId: r.tripId ?? '', ...Object.fromEntries(Object.entries(r.data as Record<string, unknown>).map(([k, v]) => [k, String(v)])) },
     }).catch(e => log.warn({ err: e }, 'push failed'));
-    await db.update(schema.notifications).set({ pushedAt: new Date() }).where(eq(schema.notifications.id, r.id));
+    await db.notification.updateMany({ where: { id: r.id }, data: { pushedAt: new Date() } });
   }
 }

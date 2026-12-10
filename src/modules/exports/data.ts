@@ -2,8 +2,7 @@
  * Everything an export needs, loaded once in a read-only snapshot and already cut to the export's scope (SRS §8.2).
  * A member scope never loads another member's individual budget, individual-budget expenses or claim (FR-EXPT-04).
  */
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
-import { db, schema, type Q } from '../../db/client.js';
+import { db, Prisma, type Q } from '../../db/client.js';
 import { istDate } from '../../lib/time.js';
 import {
   activeBudgets, budgetView, claimTotals, getMembers, getTrip, isAccepted, notDeleted,
@@ -12,15 +11,14 @@ import {
 import { CATEGORY_LABEL, extFor } from '../expenses/service.js';
 import { PURPOSE_LABEL } from '../trips/service.js';
 
-const { users, departments, locations, expenses, attachments, expenseMessages, payments, budgetChanges, auditLog } = schema;
-
 export type Scope = 'trip' | 'member' | 'each' | 'trip_and_each';
 export type Format = 'pdf' | 'xlsx' | 'zip';
 export interface ExportLimit { locationId?: string | null; dateFrom?: string | null; dateTo?: string | null }
 
-export type LocationRow = typeof locations.$inferSelect;
-export type AttachmentRow = typeof attachments.$inferSelect;
-export type PaymentRow = typeof payments.$inferSelect;
+type Row<T> = NonNullable<Awaited<T>>;
+export type LocationRow = Row<ReturnType<Q['location']['findFirst']>>;
+export type AttachmentRow = Row<ReturnType<Q['attachment']['findFirst']>>;
+export type PaymentRow = Row<ReturnType<Q['payment']['findFirst']>>;
 
 export const SCOPE_LABEL: Record<Scope, string> = { trip: 'Whole trip', member: 'One member', each: 'Each member separately', trip_and_each: 'Whole trip and each member' };
 export const DOC_LABEL: Record<string, string> = { payment_proof: 'Payment proof', invoice: 'Invoice', approval_note: 'Approval note', bank_statement: 'Bank statement', other: 'Document' };
@@ -108,20 +106,23 @@ function nameDocuments(ref: string, docs: AttachmentRow[], slugOf: (userId: stri
 export interface LoadOptions { scope: Scope; memberUserId?: string | null; limit: ExportLimit; generatedBy: string; via: string; now?: Date }
 
 export async function loadExportData(tripId: string, o: LoadOptions): Promise<ExportData> {
-  return db.transaction(async tx => loadWith(tx, tripId, o), { isolationLevel: 'repeatable read', accessMode: 'read only' });
+  return db.$transaction(async tx => {
+    await tx.$executeRaw`set transaction isolation level repeatable read, read only`;
+    return loadWith(tx, tripId, o);
+  });
 }
 
 export async function loadWith(q: Q, tripId: string, o: LoadOptions): Promise<ExportData> {
   const now = o.now ?? new Date();
   const trip = await getTrip(q, tripId);
-  const people = await q.select({ id: users.id, name: users.name, code: users.employeeCode }).from(users);
+  const people = (await q.user.findMany({ select: { id: true, name: true, employeeCode: true } })).map(p => ({ id: p.id, name: p.name, code: p.employeeCode }));
   const nameOf = new Map(people.map(p => [p.id, p.name]));
   // The owner first, then members in the order they were invited, then by name: stable across exports.
   const ms = (await getMembers(q, tripId)).filter(isAccepted).sort((a, b) =>
     Number(b.role === 'owner') - Number(a.role === 'owner') || a.invitedAt.getTime() - b.invitedAt.getTime() || (nameOf.get(a.userId) ?? '').localeCompare(nameOf.get(b.userId) ?? ''));
   const codeOf = new Map(people.map(p => [p.id, p.code]));
-  const dept = (await q.select().from(departments).where(eq(departments.id, trip.departmentId)))[0];
-  const locs = await q.select().from(locations).where(eq(locations.tripId, tripId)).orderBy(asc(locations.arrivalDate), asc(locations.createdAt));
+  const dept = await q.department.findUnique({ where: { id: trip.departmentId } });
+  const locs = await q.location.findMany({ where: { tripId }, orderBy: [{ arrivalDate: 'asc' }, { createdAt: 'asc' }] });
   const liveLocs = locs.filter(l => !l.deletedAt);
   const limitLocation = o.limit.locationId ? locs.find(l => l.id === o.limit.locationId) ?? null : null;
   const lim = limitDescribe(o.limit, limitLocation);
@@ -138,20 +139,23 @@ export async function loadWith(q: Q, tripId: string, o: LoadOptions): Promise<Ex
   const covered = o.scope === 'member' ? ms.filter(m => m.userId === o.memberUserId) : ms;
   const coveredIds = covered.map(m => m.userId);
 
-  // Expenses in scope, with the location and date limit (FR-EXPT-11). Dates are IST calendar dates.
-  const conds = [eq(expenses.tripId, tripId), notDeleted];
-  if (coveredIds.length) conds.push(inArray(expenses.userId, coveredIds)); else conds.push(sql`false`);
-  if (o.limit.locationId) conds.push(eq(expenses.locationId, o.limit.locationId));
-  if (o.limit.dateFrom) conds.push(sql`(${expenses.spentAt} at time zone 'Asia/Kolkata')::date >= ${o.limit.dateFrom}::date`);
-  if (o.limit.dateTo) conds.push(sql`(${expenses.spentAt} at time zone 'Asia/Kolkata')::date <= ${o.limit.dateTo}::date`);
-  const exps = await q.select().from(expenses).where(and(...conds)).orderBy(asc(expenses.spentAt), asc(expenses.createdAt));
+  // Expenses in scope, with the location and date limit (FR-EXPT-11). Dates are IST calendar dates (IST has no DST).
+  const istDayStart = (d: string) => new Date(`${d}T00:00:00+05:30`);
+  const spentAt: Prisma.DateTimeFilter = {};
+  if (o.limit.dateFrom) spentAt.gte = istDayStart(o.limit.dateFrom);
+  if (o.limit.dateTo) spentAt.lt = new Date(istDayStart(o.limit.dateTo).getTime() + 86_400_000);
+  const exps = await q.expense.findMany({
+    where: { tripId, ...notDeleted, userId: { in: coveredIds }, ...(o.limit.locationId ? { locationId: o.limit.locationId } : {}), spentAt },
+    orderBy: [{ spentAt: 'asc' }, { createdAt: 'asc' }],
+  });
   const expIds = exps.map(e => e.id);
 
   const receipts = expIds.length
-    ? await q.select().from(attachments).where(and(inArray(attachments.expenseId, expIds), eq(attachments.kind, 'receipt'), isNull(attachments.deletedAt))).orderBy(asc(attachments.createdAt))
+    ? await q.attachment.findMany({ where: { expenseId: { in: expIds }, kind: 'receipt', deletedAt: null }, orderBy: { createdAt: 'asc' } })
     : [];
   const msgs = expIds.length
-    ? await q.select({ m: expenseMessages, name: users.name }).from(expenseMessages).innerJoin(users, eq(users.id, expenseMessages.authorId)).where(inArray(expenseMessages.expenseId, expIds)).orderBy(asc(expenseMessages.createdAt))
+    ? (await q.expenseMessage.findMany({ where: { expenseId: { in: expIds } }, include: { author: { select: { name: true } } }, orderBy: { createdAt: 'asc' } }))
+      .map(({ author, ...m }) => ({ m, name: author.name }))
     : [];
 
   const items = new Map<string, ExpenseItem[]>();
@@ -173,18 +177,19 @@ export async function loadWith(q: Q, tripId: string, o: LoadOptions): Promise<Ex
   const poolB = budgets.find(b => b.type === 'pool');
   const pool = poolB ? await budgetView(q, poolB) : null;
 
-  const docsAll = await q.select().from(attachments)
-    .where(and(eq(attachments.tripId, tripId), eq(attachments.kind, 'document'), isNull(attachments.deletedAt), eq(attachments.status, 'uploaded')))
-    .orderBy(asc(attachments.createdAt));
+  const docsAll = await q.attachment.findMany({
+    where: { tripId, kind: 'document', deletedAt: null, status: 'uploaded' },
+    orderBy: { createdAt: 'asc' },
+  });
   // A location or date limit keeps expense documents only for expenses in the export; claim and trip documents stay.
   const docsInScope = docsAll.filter(d => d.docScope !== 'expense' || (d.expenseId && expIds.includes(d.expenseId)));
   const namedDocs = nameDocuments(trip.ref, docsInScope, slugOf, nameOf);
 
   const pays = coveredIds.length
-    ? await q.select().from(payments).where(and(eq(payments.tripId, tripId), inArray(payments.memberUserId, coveredIds))).orderBy(asc(payments.paidOn), asc(payments.recordedAt))
+    ? await q.payment.findMany({ where: { tripId, memberUserId: { in: coveredIds } }, orderBy: [{ paidOn: 'asc' }, { recordedAt: 'asc' }] })
     : [];
   const reopen = coveredIds.length
-    ? await q.select().from(auditLog).where(and(eq(auditLog.tripId, tripId), eq(auditLog.action, 'claim.reopen'), inArray(auditLog.memberUserId, coveredIds))).orderBy(asc(auditLog.at))
+    ? await q.auditLog.findMany({ where: { tripId, action: 'claim.reopen', memberUserId: { in: coveredIds } }, orderBy: { at: 'asc' } })
     : [];
 
   const members: MemberData[] = [];
@@ -216,7 +221,7 @@ export async function loadWith(q: Q, tripId: string, o: LoadOptions): Promise<Ex
   }
 
   // Budget change log: every change for a whole-trip export; the pool and the member's own for a member export.
-  const changes = await q.select().from(budgetChanges).where(eq(budgetChanges.tripId, tripId)).orderBy(asc(budgetChanges.changedAt));
+  const changes = await q.budgetChange.findMany({ where: { tripId }, orderBy: { changedAt: 'asc' } });
   const budgetLog = changes
     .filter(c => o.scope !== 'member' || c.type === 'pool' || c.memberUserId === o.memberUserId)
     .map(c => ({ at: c.changedAt, type: c.type, memberName: c.memberUserId ? nameOf.get(c.memberUserId) ?? '' : null, oldPaise: c.oldPaise, newPaise: c.newPaise, note: c.note, by: nameOf.get(c.changedBy) ?? '' }));

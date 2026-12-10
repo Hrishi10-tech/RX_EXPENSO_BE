@@ -2,10 +2,9 @@
 import express, { Router, type Request } from 'express';
 import multer from 'multer';
 import sharp from 'sharp';
-import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { config } from '../config.js';
-import { db, schema } from '../db/client.js';
+import { db } from '../db/client.js';
 import { me, requireAuth } from '../lib/auth.js';
 import { withTx } from '../lib/context.js';
 import { forbidden, notFound } from '../lib/errors.js';
@@ -218,12 +217,12 @@ memberRouter.put('/attachments/:id/content',
 memberRouter.get('/attachments/:id/content', async (req, res) => {
   const id = parse(zId, req.params.id);
   const u = me(req);
-  const a = (await db.select().from(schema.attachments).where(and(eq(schema.attachments.id, id), isNull(schema.attachments.deletedAt))))[0];
+  const a = await db.attachment.findFirst({ where: { id, deletedAt: null } });
   if (!a) throw notFound('File');
   if (!u.isFinance) {
     if (a.kind === 'document') { if (!(a.visibleToMember && a.memberUserId === u.id)) throw notFound('File'); }
     else {
-      const e = a.expenseId ? (await db.select().from(schema.expenses).where(eq(schema.expenses.id, a.expenseId)))[0] : undefined;
+      const e = a.expenseId ? await db.expense.findUnique({ where: { id: a.expenseId } }) : undefined;
       const m = await getMember(db, a.tripId, u.id);
       const approver = !!e && await managesUser(u, e.userId);
       if (!approver && (!e || !isAccepted(m) || (e.userId !== u.id && e.budgetSource !== 'pool'))) throw notFound('File');
@@ -252,11 +251,12 @@ memberRouter.get('/notifications', async (req, res) => {
   const limit = Math.min(Number(req.query.limit ?? 50), 200);
   // Finance users also see their finance alerts (claims ready, replies) in the mobile app.
   const channels = u.client === 'web' ? ['web', 'both'] : u.isFinance ? ['app', 'both', 'web'] : ['app', 'both'];
-  const rows = await db.select().from(schema.notifications)
-    .where(and(eq(schema.notifications.userId, u.id), inArray(schema.notifications.channel, channels), before ? lt(schema.notifications.createdAt, before) : sql`true`))
-    .orderBy(desc(schema.notifications.createdAt)).limit(limit);
-  const unread = await db.select({ c: sql<number>`count(*)` }).from(schema.notifications).where(and(eq(schema.notifications.userId, u.id), inArray(schema.notifications.channel, channels), isNull(schema.notifications.readAt)));
-  res.json({ items: rows.map(notificationDto), unread: Number(unread[0].c) });
+  const rows = await db.notification.findMany({
+    where: { userId: u.id, channel: { in: channels }, ...(before ? { createdAt: { lt: before } } : {}) },
+    orderBy: { createdAt: 'desc' }, take: limit,
+  });
+  const unread = await db.notification.count({ where: { userId: u.id, channel: { in: channels }, readAt: null } });
+  res.json({ items: rows.map(notificationDto), unread });
 });
 
 memberRouter.post('/notifications/read', async (req, res) => {
@@ -264,7 +264,9 @@ memberRouter.post('/notifications/read', async (req, res) => {
   const u = me(req);
   // Finance users also see their finance alerts (claims ready, replies) in the mobile app.
   const channels = u.client === 'web' ? ['web', 'both'] : u.isFinance ? ['app', 'both', 'web'] : ['app', 'both'];
-  await db.update(schema.notifications).set({ readAt: new Date() }).where(and(eq(schema.notifications.userId, u.id), isNull(schema.notifications.readAt), inArray(schema.notifications.channel, channels),
-    b.all ? sql`true` : inArray(schema.notifications.id, b.ids?.length ? b.ids : ['00000000-0000-0000-0000-000000000000'])));
+  await db.notification.updateMany({
+    where: { userId: u.id, readAt: null, channel: { in: channels }, ...(b.all ? {} : { id: { in: b.ids ?? [] } }) },
+    data: { readAt: new Date() },
+  });
   res.status(204).end();
 });

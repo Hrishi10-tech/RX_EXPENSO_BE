@@ -2,33 +2,35 @@
  * Shared domain queries and rules used by every module: loading trips and members with locks,
  * the visibility rule for expenses (FR-ROLE-03/04), budget draw-down (FR-BUD-02) and claim status (FR-VER-06).
  */
-import { and, asc, eq, inArray, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
-import { schema, type Q } from '../db/client.js';
+import { lockRows, one, Prisma, type Q } from '../db/client.js';
 import type { Ctx } from '../lib/context.js';
 import { forbidden, notFound } from '../lib/errors.js';
 
-const { trips, tripMembers, expenses, budgets, payments, users } = schema;
-export type Trip = typeof trips.$inferSelect;
-export type Member = typeof tripMembers.$inferSelect;
-export type Expense = typeof expenses.$inferSelect;
-export type Budget = typeof budgets.$inferSelect;
+type Row<T> = NonNullable<Awaited<T>>;
+export type Trip = Row<ReturnType<Q['trip']['findFirst']>>;
+export type Member = Row<ReturnType<Q['tripMember']['findFirst']>>;
+export type Expense = Row<ReturnType<Q['expense']['findFirst']>>;
+export type Budget = Row<ReturnType<Q['budget']['findFirst']>>;
 
 export async function getTrip(q: Q, tripId: string, lock = false): Promise<Trip> {
-  const base = q.select().from(trips).where(eq(trips.id, tripId));
-  const rows = lock ? await base.for('update') : await base;
-  if (!rows[0]) throw notFound('Trip');
-  return rows[0];
+  if (lock) await lockRows(q, 'trips', tripId);
+  const t = await q.trip.findUnique({ where: { id: tripId } });
+  if (!t) throw notFound('Trip');
+  return t;
 }
 
+/** The owner first, then everyone else in the order they were invited. */
 export async function getMembers(q: Q, tripId: string): Promise<Member[]> {
-  return q.select().from(tripMembers).where(eq(tripMembers.tripId, tripId))
-    .orderBy(sql`(${tripMembers.role} = 'owner') desc`, asc(tripMembers.invitedAt), asc(tripMembers.id));
+  const ms = await q.tripMember.findMany({ where: { tripId }, orderBy: [{ invitedAt: 'asc' }, { id: 'asc' }] });
+  return [...ms.filter(m => m.role === 'owner'), ...ms.filter(m => m.role !== 'owner')];
 }
 
 export async function getMember(q: Q, tripId: string, userId: string, lock = false): Promise<Member | undefined> {
-  const base = q.select().from(tripMembers).where(and(eq(tripMembers.tripId, tripId), eq(tripMembers.userId, userId)));
-  const rows = lock ? await base.for('update') : await base;
-  return rows[0];
+  if (lock) {
+    const r = await one<{ id: string }>(q, Prisma.sql`select id from trip_members where trip_id = ${tripId}::uuid and user_id = ${userId}::uuid for update`);
+    if (!r) return undefined;
+  }
+  return (await q.tripMember.findUnique({ where: { tripId_userId: { tripId, userId } } })) ?? undefined;
 }
 
 export const isAccepted = (m?: Member) => !!m && m.joinStatus === 'accepted';
@@ -44,16 +46,18 @@ export async function requireMemberAccess(ctx: Ctx, tripId: string, lock = false
 }
 
 /** Expenses the viewer may see: everything on the trip pool, plus their own (FR-ROLE-03). */
-export function visibleTo(viewerId: string): SQL {
-  return or(eq(expenses.budgetSource, 'pool'), eq(expenses.userId, viewerId))!;
+export function visibleTo(viewerId: string): Prisma.ExpenseWhereInput {
+  return { OR: [{ budgetSource: 'pool' }, { userId: viewerId }] };
 }
-export const notDeleted = isNull(expenses.deletedAt);
+/** The same rule for raw SQL, on an expenses table aliased as `e`. */
+export const visibleToSql = (viewerId: string) => Prisma.sql`(e.budget_source = 'pool' or e.user_id = ${viewerId}::uuid)`;
+export const notDeleted = { deletedAt: null } satisfies Prisma.ExpenseWhereInput;
 
-/** Amount an expense draws from its budget: approved amount if set, never for rejected or company-paid (FR-BUD-02). */
-export const drawSql = sql<number>`case when ${expenses.paidBy} = 'self' and ${expenses.verification} <> 'rejected' then coalesce(${expenses.approvedPaise}, ${expenses.amountPaise}) else 0 end`;
+/** Amount an expense (aliased `e`) draws from its budget: approved amount if set, never for rejected or company-paid (FR-BUD-02). */
+export const drawSql = Prisma.sql`case when e.paid_by = 'self' and e.verification <> 'rejected' then coalesce(e.approved_paise, e.amount_paise) else 0 end`;
 
 export async function activeBudgets(q: Q, tripId: string): Promise<Budget[]> {
-  return q.select().from(budgets).where(and(eq(budgets.tripId, tripId), isNull(budgets.removedAt)));
+  return q.budget.findMany({ where: { tripId, removedAt: null } });
 }
 
 export interface BudgetView {
@@ -70,10 +74,10 @@ export interface BudgetView {
 
 export async function budgetSpent(q: Q, b: Budget): Promise<number> {
   const cond = b.type === 'pool'
-    ? and(eq(expenses.tripId, b.tripId), eq(expenses.budgetSource, 'pool'), notDeleted)
-    : and(eq(expenses.tripId, b.tripId), eq(expenses.budgetSource, 'individual'), eq(expenses.userId, b.memberUserId!), notDeleted);
-  const r = await q.select({ s: sql<number>`coalesce(sum(${drawSql}), 0)` }).from(expenses).where(cond);
-  return Number(r[0]?.s ?? 0);
+    ? Prisma.sql`e.trip_id = ${b.tripId}::uuid and e.budget_source = 'pool' and e.deleted_at is null`
+    : Prisma.sql`e.trip_id = ${b.tripId}::uuid and e.budget_source = 'individual' and e.user_id = ${b.memberUserId!}::uuid and e.deleted_at is null`;
+  const r = await one<{ s: number }>(q, Prisma.sql`select coalesce(sum(${drawSql}), 0) s from expenses e where ${cond}`);
+  return Number(r?.s ?? 0);
 }
 
 /**
@@ -108,27 +112,28 @@ export interface ClaimTotals {
 }
 
 export async function claimTotals(q: Q, tripId: string, userId: string): Promise<ClaimTotals> {
-  const r = await q.select({
-    total: sql<number>`coalesce(sum(${expenses.amountPaise}), 0)`,
-    company: sql<number>`coalesce(sum(case when ${expenses.paidBy} = 'company' then ${expenses.amountPaise} else 0 end), 0)`,
-    self: sql<number>`coalesce(sum(case when ${expenses.paidBy} = 'self' then ${expenses.amountPaise} else 0 end), 0)`,
-    rejected: sql<number>`coalesce(sum(case when ${expenses.verification} = 'rejected' then ${expenses.amountPaise} else 0 end), 0)`,
-    reimbursable: sql<number>`coalesce(sum(case when ${expenses.paidBy} = 'self' and ${expenses.verification} = 'verified' then coalesce(${expenses.approvedPaise}, ${expenses.amountPaise}) else 0 end), 0)`,
-    pool: sql<number>`coalesce(sum(case when ${expenses.budgetSource} = 'pool' then ${expenses.amountPaise} else 0 end), 0)`,
-    individual: sql<number>`coalesce(sum(case when ${expenses.budgetSource} = 'individual' then ${expenses.amountPaise} else 0 end), 0)`,
-    unbudgeted: sql<number>`coalesce(sum(case when ${expenses.budgetSource} = 'unbudgeted' then ${expenses.amountPaise} else 0 end), 0)`,
-    count: sql<number>`count(*)`,
-    verified: sql<number>`count(*) filter (where ${expenses.verification} = 'verified')`,
-    query: sql<number>`count(*) filter (where ${expenses.verification} = 'query')`,
-    rejectedN: sql<number>`count(*) filter (where ${expenses.verification} = 'rejected')`,
-    pending: sql<number>`count(*) filter (where ${expenses.verification} = 'pending')`,
-    // The outer column is written out in full: inside the subquery a bare "id" would resolve to the attachment's own id.
-    missing: sql<number>`count(*) filter (where ${expenses.paidBy} = 'self' and not exists (select 1 from attachments a where a.expense_id = "expenses"."id" and a.kind = 'receipt' and a.deleted_at is null and a.status = 'uploaded'))`,
-  }).from(expenses).where(and(eq(expenses.tripId, tripId), eq(expenses.userId, userId), notDeleted, eq(expenses.mgrStatus, 'approved')));
-  const x = r[0]!;
-  const paid = await q.select({ s: sql<number>`coalesce(sum(${payments.amountPaise}), 0)` }).from(payments)
-    .where(and(eq(payments.tripId, tripId), eq(payments.memberUserId, userId)));
-  const paidPaise = Number(paid[0]?.s ?? 0);
+  const x = (await one<{
+    total: number; company: number; self: number; rejected: number; reimbursable: number; pool: number; individual: number; unbudgeted: number;
+    count: number; verified: number; query: number; rejectedN: number; pending: number; missing: number;
+  }>(q, Prisma.sql`select
+    coalesce(sum(e.amount_paise), 0) total,
+    coalesce(sum(case when e.paid_by = 'company' then e.amount_paise else 0 end), 0) company,
+    coalesce(sum(case when e.paid_by = 'self' then e.amount_paise else 0 end), 0) self,
+    coalesce(sum(case when e.verification = 'rejected' then e.amount_paise else 0 end), 0) rejected,
+    coalesce(sum(case when e.paid_by = 'self' and e.verification = 'verified' then coalesce(e.approved_paise, e.amount_paise) else 0 end), 0) reimbursable,
+    coalesce(sum(case when e.budget_source = 'pool' then e.amount_paise else 0 end), 0) pool,
+    coalesce(sum(case when e.budget_source = 'individual' then e.amount_paise else 0 end), 0) individual,
+    coalesce(sum(case when e.budget_source = 'unbudgeted' then e.amount_paise else 0 end), 0) unbudgeted,
+    count(*) count,
+    count(*) filter (where e.verification = 'verified') verified,
+    count(*) filter (where e.verification = 'query') query,
+    count(*) filter (where e.verification = 'rejected') "rejectedN",
+    count(*) filter (where e.verification = 'pending') pending,
+    count(*) filter (where e.paid_by = 'self' and not exists (select 1 from attachments a where a.expense_id = e.id and a.kind = 'receipt' and a.deleted_at is null and a.status = 'uploaded')) missing
+    from expenses e
+    where e.trip_id = ${tripId}::uuid and e.user_id = ${userId}::uuid and e.deleted_at is null and e.mgr_status = 'approved'`))!;
+  const paid = await one<{ s: number }>(q, Prisma.sql`select coalesce(sum(amount_paise), 0) s from payments where trip_id = ${tripId}::uuid and member_user_id = ${userId}::uuid`);
+  const paidPaise = Number(paid?.s ?? 0);
   return {
     totalPaise: x.total, companyPaise: x.company, selfPaise: x.self, rejectedPaise: x.rejected,
     reimbursablePaise: x.reimbursable, paidPaise, balancePaise: x.reimbursable - paidPaise,
@@ -150,16 +155,15 @@ export async function recomputeClaim(ctx: Ctx, tripId: string, userId: string): 
   if (!m.actualEnd) status = t.paidPaise > 0 ? 'part_paid' : 'open';
   else {
     const settled = t.pending === 0 && t.query === 0;
-    const lastPay = await ctx.tx.select({ at: sql<Date>`max(${payments.recordedAt})` }).from(payments)
-      .where(and(eq(payments.tripId, tripId), eq(payments.memberUserId, userId)));
-    const reopenedSincePay = !!m.reopenedAt && (!lastPay[0]?.at || new Date(lastPay[0].at) < m.reopenedAt);
+    const lastPay = await ctx.tx.payment.aggregate({ where: { tripId, memberUserId: userId }, _max: { recordedAt: true } });
+    const reopenedSincePay = !!m.reopenedAt && (!lastPay._max.recordedAt || lastPay._max.recordedAt < m.reopenedAt);
     if (settled && t.paidPaise > 0 && t.balancePaise <= 0 && !reopenedSincePay) status = 'reimbursed';
     else if (t.paidPaise > 0 && t.balancePaise > 0) status = 'part_paid';
     else if (settled) status = 'verified';
     else status = 'ready';
   }
   if (status !== m.claimStatus) {
-    await ctx.tx.update(tripMembers).set({ claimStatus: status, claimStatusAt: ctx.now, updatedAt: ctx.now }).where(eq(tripMembers.id, m.id));
+    await ctx.tx.tripMember.update({ where: { id: m.id }, data: { claimStatus: status, claimStatusAt: ctx.now, updatedAt: ctx.now } });
   }
   return status;
 }
@@ -173,17 +177,16 @@ export async function maybeCloseTrip(ctx: Ctx, tripId: string): Promise<boolean>
   const ms = await getMembers(ctx.tx, tripId);
   const accepted = ms.filter(isAccepted);
   if (!accepted.length || accepted.some(m => !m.actualEnd)) return false;
-  await ctx.tx.update(trips).set({ status: 'closed', closedAt: ctx.now, updatedAt: ctx.now, version: sql`${trips.version} + 1` }).where(eq(trips.id, tripId));
-  await ctx.tx.update(tripMembers).set({ joinStatus: 'expired', updatedAt: ctx.now })
-    .where(and(eq(tripMembers.tripId, tripId), eq(tripMembers.joinStatus, 'invited')));
+  await ctx.tx.trip.update({ where: { id: tripId }, data: { status: 'closed', closedAt: ctx.now, updatedAt: ctx.now, version: { increment: 1 } } });
+  await ctx.tx.tripMember.updateMany({ where: { tripId, joinStatus: 'invited' }, data: { joinStatus: 'expired', updatedAt: ctx.now } });
   return true;
 }
 
 export async function userNames(q: Q, ids: string[]): Promise<Map<string, { name: string; employeeCode: string }>> {
   const uniq = [...new Set(ids)].filter(Boolean);
   if (!uniq.length) return new Map();
-  const rows = await q.select({ id: users.id, name: users.name, code: users.employeeCode }).from(users).where(inArray(users.id, uniq));
-  return new Map(rows.map(r => [r.id, { name: r.name, employeeCode: r.code }]));
+  const rows = await q.user.findMany({ where: { id: { in: uniq } }, select: { id: true, name: true, employeeCode: true } });
+  return new Map(rows.map(r => [r.id, { name: r.name, employeeCode: r.employeeCode }]));
 }
 
 export const firstName = (n: string) => n.split(' ')[0];
@@ -193,4 +196,3 @@ export function otherAccepted(ms: Member[], exceptUserId?: string | null) {
   return ms.filter(m => isAccepted(m) && m.userId !== exceptUserId).map(m => m.userId);
 }
 export const acceptedIds = (ms: Member[]) => ms.filter(isAccepted).map(m => m.userId);
-export { and, eq, ne, or, sql, inArray, isNull };

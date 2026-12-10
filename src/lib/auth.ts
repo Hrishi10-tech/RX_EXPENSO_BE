@@ -1,9 +1,8 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
-import { eq } from 'drizzle-orm';
 import { config } from '../config.js';
-import { db, schema } from '../db/client.js';
+import { db, type DB } from '../db/client.js';
 import type { Actor } from './context.js';
 import { forbidden, unauthorized, AppError } from './errors.js';
 
@@ -24,7 +23,7 @@ export function signAccess(userId: string, client: Client) {
 export const newOpaqueToken = () => crypto.randomBytes(32).toString('base64url');
 export const sha256 = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
 
-type UserRow = typeof schema.users.$inferSelect;
+type UserRow = NonNullable<Awaited<ReturnType<DB['user']['findFirst']>>>;
 export function actorFromUser(u: UserRow, client: Client): AuthUser {
   return { id: u.id, name: u.name, email: u.email, isFinance: u.isFinance, isAdmin: u.isAdmin, tier: u.tier, departmentId: u.departmentId, client };
 }
@@ -39,7 +38,7 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
   } catch {
     throw new AppError(401, 'token_expired', 'Session expired. Sign in again.');
   }
-  const u = await db.query.users.findFirst({ where: eq(schema.users.id, payload.sub) });
+  const u = await db.user.findUnique({ where: { id: payload.sub } });
   if (!u) throw unauthorized();
   if (!u.active) throw new AppError(401, 'deactivated', 'This account is no longer active.', { contact: await (await import('../modules/auth/service.js')).supportContact() });
   if (payload.cl === 'web' && !u.isFinance && !u.isAdmin) throw forbidden('The web app is for finance and administrators.', 'web_role_required');

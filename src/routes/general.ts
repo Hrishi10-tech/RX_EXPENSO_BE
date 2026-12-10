@@ -5,10 +5,9 @@
 import express, { Router, type Request } from 'express';
 import multer from 'multer';
 import sharp from 'sharp';
-import { and, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { config } from '../config.js';
-import { db, schema } from '../db/client.js';
+import { db } from '../db/client.js';
 import { me, requireAuth, requireFinance } from '../lib/auth.js';
 import { withTx } from '../lib/context.js';
 import { notFound } from '../lib/errors.js';
@@ -95,10 +94,10 @@ generalRouter.put('/general-files/:id/content',
 generalRouter.get('/general-files/:id/content', async (req, res) => {
   const fid = id(req);
   const u = me(req);
-  const f = (await db.select().from(schema.generalExpenseFiles).where(and(eq(schema.generalExpenseFiles.id, fid), isNull(schema.generalExpenseFiles.deletedAt))))[0];
+  const f = await db.generalExpenseFile.findFirst({ where: { id: fid, deletedAt: null } });
   if (!f) throw notFound('File');
   if (!u.isFinance) {
-    const g = (await db.select().from(schema.generalExpenses).where(eq(schema.generalExpenses.id, f.generalExpenseId)))[0];
+    const g = await db.generalExpense.findUnique({ where: { id: f.generalExpenseId } });
     if (!g || (g.userId !== u.id && !(await managesUser(u, g.userId)))) throw notFound('File');
   }
   if (f.status !== 'uploaded' || !f.storageKey) { res.status(409).json({ error: { code: 'not_uploaded', message: 'The file is still on the member’s phone.' } }); return; }

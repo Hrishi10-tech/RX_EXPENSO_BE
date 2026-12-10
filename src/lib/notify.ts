@@ -1,5 +1,4 @@
-import { and, eq } from 'drizzle-orm';
-import { schema } from '../db/client.js';
+import { Prisma, type Q } from '../db/client.js';
 import type { Ctx } from './context.js';
 import { sendPush } from './push.js';
 import { emitToUserClient } from './realtime.js';
@@ -18,10 +17,10 @@ export interface NotifyInput {
 export async function notify(ctx: Ctx, userIds: Array<string | null | undefined>, n: NotifyInput) {
   const ids = [...new Set(userIds.filter((x): x is string => !!x))];
   if (!ids.length) return;
-  const rows = await ctx.tx.insert(schema.notifications).values(ids.map(userId => ({
-    userId, type: n.type, title: n.title, body: n.body, tripId: n.tripId ?? null, data: n.data ?? {},
+  const rows = await ctx.tx.notification.createManyAndReturn({ data: ids.map(userId => ({
+    userId, type: n.type, title: n.title, body: n.body, tripId: n.tripId ?? null, data: (n.data ?? {}) as Prisma.InputJsonObject,
     sensitive: n.sensitive ?? false, channel: n.channel ?? 'app', createdAt: ctx.now,
-  }))).returning();
+  })) });
   ctx.after.push(async () => {
     for (const r of rows) {
       const dto = notificationDto(r);
@@ -36,11 +35,12 @@ export async function notify(ctx: Ctx, userIds: Array<string | null | undefined>
 
 /** Finance users see these on the web (claims ready, replies, budget alerts, exports). */
 export async function notifyFinance(ctx: Ctx, n: NotifyInput, exceptUserIds: string[] = []) {
-  const fin = await ctx.tx.select({ id: schema.users.id }).from(schema.users)
-    .where(and(eq(schema.users.isFinance, true), eq(schema.users.active, true)));
+  const fin = await ctx.tx.user.findMany({ where: { isFinance: true, active: true }, select: { id: true } });
   await notify(ctx, fin.map(f => f.id).filter(id => !exceptUserIds.includes(id)), { channel: 'web', ...n });
 }
 
-export function notificationDto(r: typeof schema.notifications.$inferSelect) {
+export type NotificationRow = NonNullable<Awaited<ReturnType<Q['notification']['findFirst']>>>;
+
+export function notificationDto(r: NotificationRow) {
   return { id: r.id, type: r.type, title: r.title, body: r.body, tripId: r.tripId, data: r.data, createdAt: r.createdAt, readAt: r.readAt, channel: r.channel };
 }

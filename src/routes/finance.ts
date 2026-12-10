@@ -1,10 +1,9 @@
-/** Finance console endpoints (SRS §7). Finance role required; administrators without it see no expense data. */
+   /** Finance console endpoints (SRS §7). Finance role required; administrators without it see no expense data. */
 import { Router, type Request } from 'express';
 import multer from 'multer';
-import { and, asc, desc, eq, gte, ilike, lte, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { config } from '../config.js';
-import { db, schema } from '../db/client.js';
+import { db } from '../db/client.js';
 import { me, requireAuth, requireFinance } from '../lib/auth.js';
 import { withTx } from '../lib/context.js';
 import { badRequest } from '../lib/errors.js';
@@ -152,12 +151,14 @@ financeRouter.delete('/documents/:id', async (req, res) => {
 /* ---------- people and departments for filters ---------- */
 financeRouter.get('/people', async (req, res) => {
   const q = String(req.query.q ?? '').trim();
-  const rows = await db.select({ id: schema.users.id, name: schema.users.name, employeeCode: schema.users.employeeCode, departmentId: schema.users.departmentId, active: schema.users.active, isFinance: schema.users.isFinance })
-    .from(schema.users).where(q ? ilike(schema.users.name, `%${q}%`) : sql`true`).orderBy(asc(schema.users.name)).limit(200);
+  const rows = await db.user.findMany({
+    select: { id: true, name: true, employeeCode: true, departmentId: true, active: true, isFinance: true },
+    where: q ? { name: { contains: q, mode: 'insensitive' } } : {}, orderBy: { name: 'asc' }, take: 200,
+  });
   res.json(rows);
 });
 financeRouter.get('/departments', async (_req, res) => {
-  res.json(await db.select().from(schema.departments).orderBy(asc(schema.departments.name)));
+  res.json(await db.department.findMany({ orderBy: { name: 'asc' } }));
 });
 
 /* ---------- audit log (W11) ---------- */

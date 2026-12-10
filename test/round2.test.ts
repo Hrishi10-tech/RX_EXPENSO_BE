@@ -1,6 +1,5 @@
-import { eq } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { db, schema } from '../src/db/client.js';
+import { db } from '../src/db/client.js';
 import { DEMO_PASSWORD, emailOf, seed } from '../src/db/seed.js';
 import { runScheduledWork } from '../src/jobs/scheduler.js';
 import { outbox } from '../src/lib/mailer.js';
@@ -35,7 +34,7 @@ describe('budgets saved together (FR-BUD-03)', () => {
     const r = await meera.put(`/finance/trips/${S.T.pune}/budgets`, { pool: { amountPaise: 3000000 }, individuals: { [S.U.arjun.id]: { amountPaise: 1000000 } }, note: 'KOL budget' });
     expect(r.status).toBe(200);
     expect(r.body.askedToChoose).toEqual([S.U.arjun.id]);
-    const flight = (await db.select().from(schema.expenses).where(eq(schema.expenses.id, S.E.pune1)))[0];
+    const flight = (await db.expense.findUniqueOrThrow({ where: { id: S.E.pune1 } }));
     expect(flight.budgetSource).toBe('unbudgeted');
     expect(flight.needsBudgetChoice).toBe(true);
     const notes = await as(await login('arjun')).get('/notifications');
@@ -50,7 +49,7 @@ describe('budgets saved together (FR-BUD-03)', () => {
     expect(r.body.charged).toBeGreaterThan(0);
     const swap = await meera.put(`/finance/trips/${S.T.kochi}/budgets`, { pool: null, individuals: { [S.U.farhan.id]: { amountPaise: 500000 } } });
     expect(swap.status).toBe(200);
-    const rows = await db.select().from(schema.expenses).where(eq(schema.expenses.tripId, S.T.kochi));
+    const rows = await db.expense.findMany({ where: { tripId: S.T.kochi } });
     expect(rows.filter(e => e.userId === S.U.farhan.id && e.paidBy === 'self').every(e => e.budgetSource === 'unbudgeted')).toBe(true);
   });
 });

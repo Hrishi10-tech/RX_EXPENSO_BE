@@ -1,6 +1,5 @@
 /** Locations within a trip (SRS §4.6). */
-import { and, asc, eq, isNull, sql } from 'drizzle-orm';
-import { schema } from '../../db/client.js';
+import { dateOnly, type Q } from '../../db/client.js';
 import { audit } from '../../lib/audit.js';
 import type { Ctx } from '../../lib/context.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
@@ -8,8 +7,7 @@ import { tripChanged } from '../../lib/realtime.js';
 import { istDate } from '../../lib/time.js';
 import { getMembers, requireMemberAccess, tripIsLive, type Trip } from '../domain.js';
 
-const { locations, expenses } = schema;
-export type LocationRow = typeof locations.$inferSelect;
+export type LocationRow = NonNullable<Awaited<ReturnType<Q['location']['findFirst']>>>;
 
 export interface LocationInput {
   clientId?: string | null; city: string; venue?: string | null; address?: string | null; lat?: number | null; lng?: number | null;
@@ -44,9 +42,10 @@ async function validate(ctx: Ctx, trip: Trip, input: LocationInput, exceptId?: s
   if (input.departureDate < w.from || input.departureDate > w.to) errs.push({ field: 'departureDate', message: `Pick a date between ${w.from} and ${w.to}.` });
   if (errs.length) throw badRequest('validation', 'Some fields need attention.', errs);
   if (!input.confirmOverlap) {
-    const overl = await ctx.tx.select().from(locations).where(and(eq(locations.tripId, trip.id), isNull(locations.deletedAt),
-      sql`${locations.arrivalDate} < ${input.departureDate}::date`, sql`${locations.departureDate} > ${input.arrivalDate}::date`,
-      exceptId ? sql`${locations.id} <> ${exceptId}` : sql`true`));
+    const overl = await ctx.tx.location.findMany({ where: {
+      tripId: trip.id, deletedAt: null, arrivalDate: { lt: dateOnly(input.departureDate) }, departureDate: { gt: dateOnly(input.arrivalDate) },
+      ...(exceptId ? { id: { not: exceptId } } : {}),
+    } });
     if (overl.length) {
       // FR-LOC-07: a warning the member may confirm past, with a suggested fix.
       const o = overl[0];
@@ -61,23 +60,23 @@ async function validate(ctx: Ctx, trip: Trip, input: LocationInput, exceptId?: s
 export async function addLocation(ctx: Ctx, tripId: string, input: LocationInput) {
   const { trip } = await requireMemberAccess(ctx, tripId, true);
   if (input.clientId) {
-    const ex = (await ctx.tx.select().from(locations).where(and(eq(locations.tripId, tripId), eq(locations.clientId, input.clientId))))[0];
+    const ex = await ctx.tx.location.findUnique({ where: { tripId_clientId: { tripId, clientId: input.clientId } } });
     if (ex) return ex;
   }
   if (!tripIsLive(trip)) throw conflict('trip_not_live', 'Locations can be added while the trip is scheduled or running.');
   await validate(ctx, trip, input);
-  const [l] = await ctx.tx.insert(locations).values({
+  const l = await ctx.tx.location.create({ data: {
     tripId, clientId: input.clientId ?? null, city: input.city.trim(), venue: input.venue?.trim() || null, address: input.address?.trim() || null,
-    lat: input.lat ?? null, lng: input.lng ?? null, arrivalDate: input.arrivalDate, departureDate: input.departureDate, notes: input.notes?.trim() || null,
+    lat: input.lat ?? null, lng: input.lng ?? null, arrivalDate: dateOnly(input.arrivalDate), departureDate: dateOnly(input.departureDate), notes: input.notes?.trim() || null,
     addedBy: ctx.actor.id!, createdAt: ctx.now, updatedAt: ctx.now,
-  }).returning();
+  } });
   await audit(ctx, { action: 'location.add', entity: 'location', entityId: l.id, tripId, after: l });
   ctx.after.push(() => tripChanged(tripId, 'location'));
   return l;
 }
 
 export async function updateLocation(ctx: Ctx, locationId: string, input: Partial<LocationInput>) {
-  const l = (await ctx.tx.select().from(locations).where(and(eq(locations.id, locationId), isNull(locations.deletedAt))))[0];
+  const l = await ctx.tx.location.findFirst({ where: { id: locationId, deletedAt: null } });
   if (!l) throw notFound('Location');
   const { trip } = await requireMemberAccess(ctx, l.tripId, true);
   if (l.addedBy !== ctx.actor.id && trip.ownerId !== ctx.actor.id) throw forbidden('Only the member who added this location, or the owner, can change it.');
@@ -85,7 +84,7 @@ export async function updateLocation(ctx: Ctx, locationId: string, input: Partia
   const merged = { city: input.city ?? l.city, venue: input.venue === undefined ? l.venue : input.venue, address: input.address === undefined ? l.address : input.address, lat: input.lat === undefined ? l.lat : input.lat, lng: input.lng === undefined ? l.lng : input.lng, arrivalDate: input.arrivalDate ?? l.arrivalDate, departureDate: input.departureDate ?? l.departureDate, notes: input.notes === undefined ? l.notes : input.notes, confirmOverlap: input.confirmOverlap };
   await validate(ctx, trip, merged, l.id);
   const { confirmOverlap: _c, ...vals } = merged;
-  const [u] = await ctx.tx.update(locations).set({ ...vals, updatedAt: ctx.now }).where(eq(locations.id, l.id)).returning();
+  const u = await ctx.tx.location.update({ where: { id: l.id }, data: { ...vals, arrivalDate: dateOnly(vals.arrivalDate), departureDate: dateOnly(vals.departureDate), updatedAt: ctx.now } });
   await audit(ctx, { action: 'location.update', entity: 'location', entityId: l.id, tripId: l.tripId, before: l, after: u });
   ctx.after.push(() => tripChanged(l.tripId, 'location'));
   return u;
@@ -93,19 +92,19 @@ export async function updateLocation(ctx: Ctx, locationId: string, input: Partia
 
 /** FR-LOC-06: never delete a location in use (even by expenses the viewer cannot see) or the last one. */
 export async function deleteLocation(ctx: Ctx, locationId: string) {
-  const l = (await ctx.tx.select().from(locations).where(and(eq(locations.id, locationId), isNull(locations.deletedAt))))[0];
+  const l = await ctx.tx.location.findFirst({ where: { id: locationId, deletedAt: null } });
   if (!l) throw notFound('Location');
   const { trip } = await requireMemberAccess(ctx, l.tripId, true);
   if (l.addedBy !== ctx.actor.id && trip.ownerId !== ctx.actor.id) throw forbidden('Only the member who added this location, or the owner, can delete it.');
-  const used = await ctx.tx.select({ c: sql<number>`count(*)` }).from(expenses).where(and(eq(expenses.locationId, l.id), isNull(expenses.deletedAt)));
-  if (Number(used[0].c) > 0) throw conflict('location_in_use', `${l.city} is in use, so it cannot be deleted.`);
-  const count = await ctx.tx.select({ c: sql<number>`count(*)` }).from(locations).where(and(eq(locations.tripId, l.tripId), isNull(locations.deletedAt)));
-  if (Number(count[0].c) <= 1) throw conflict('last_location', 'A trip always keeps at least one location.');
-  await ctx.tx.update(locations).set({ deletedAt: ctx.now, updatedAt: ctx.now }).where(eq(locations.id, l.id));
+  const used = await ctx.tx.expense.count({ where: { locationId: l.id, deletedAt: null } });
+  if (used > 0) throw conflict('location_in_use', `${l.city} is in use, so it cannot be deleted.`);
+  const count = await ctx.tx.location.count({ where: { tripId: l.tripId, deletedAt: null } });
+  if (count <= 1) throw conflict('last_location', 'A trip always keeps at least one location.');
+  await ctx.tx.location.update({ where: { id: l.id }, data: { deletedAt: ctx.now, updatedAt: ctx.now } });
   await audit(ctx, { action: 'location.delete', entity: 'location', entityId: l.id, tripId: l.tripId, before: l });
   ctx.after.push(() => tripChanged(l.tripId, 'location'));
 }
 
 export async function tripLocations(ctx: Ctx, tripId: string) {
-  return ctx.tx.select().from(locations).where(and(eq(locations.tripId, tripId), isNull(locations.deletedAt))).orderBy(asc(locations.arrivalDate), asc(locations.createdAt));
+  return ctx.tx.location.findMany({ where: { tripId, deletedAt: null }, orderBy: [{ arrivalDate: 'asc' }, { createdAt: 'asc' }] });
 }

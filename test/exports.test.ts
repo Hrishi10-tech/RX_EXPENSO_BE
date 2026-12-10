@@ -1,10 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
-import { eq } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { config } from '../src/config.js';
-import { db, schema } from '../src/db/client.js';
+import { db } from '../src/db/client.js';
 import { seed } from '../src/db/seed.js';
 import { runQueuedExports } from '../src/modules/exports/service.js';
 import { api, as, login } from './helpers.js';
@@ -14,7 +13,7 @@ let S: Awaited<ReturnType<typeof seed>>;
 let ref = '';
 beforeAll(async () => {
   S = await seed({ exports: false, quiet: true, tinyReceipts: true });
-  ref = (await db.select().from(schema.trips).where(eq(schema.trips.id, S.T.mt)))[0].ref;
+  ref = (await db.trip.findUniqueOrThrow({ where: { id: S.T.mt } })).ref;
 });
 
 const binary = (res: import('supertest').Response, cb: (e: Error | null, b: Buffer) => void) => {
@@ -95,7 +94,7 @@ describe('building exports (FR-EXPT-01..07)', () => {
     const s = await login('meera', 'web');
     const q = await as(s).post(`/finance/trips/${S.T.cath}/exports`, { scope: 'trip_and_each', formats: ['zip'] });
     await runQueuedExports();
-    const cref = (await db.select().from(schema.trips).where(eq(schema.trips.id, S.T.cath)))[0].ref;
+    const cref = (await db.trip.findUniqueOrThrow({ where: { id: S.T.cath } })).ref;
     const zip = await download(s.token, q.body.id, 'zip');
     const names = zipEntries(zip.body as Buffer);
     const root = `${cref}_Cath-lab-install-Hyderabad_PROVISIONAL`;
@@ -136,7 +135,7 @@ describe('building exports (FR-EXPT-01..07)', () => {
   });
 
   it('fails with the file named when storage can’t supply a receipt, and retries (W08·d)', async () => {
-    const rec = (await db.select().from(schema.attachments).where(eq(schema.attachments.expenseId, S.E.r1)))[0];
+    const rec = (await db.attachment.findFirstOrThrow({ where: { expenseId: S.E.r1 } }));
     const file = path.resolve(config.STORAGE_DIR, rec.storageKey!);
     const aside = `${file}.aside`;
     await fs.rename(file, aside);

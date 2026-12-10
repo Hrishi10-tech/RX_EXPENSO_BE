@@ -1,7 +1,7 @@
 # Expenso API
 
 One API for the Flutter member app and the React finance console: Node.js 22, Express 5, TypeScript, PostgreSQL 16
-with Drizzle ORM, Socket.IO for live updates, S3-compatible storage for files. The contract is
+with Prisma ORM, Socket.IO for live updates, S3-compatible storage for files. The contract is
 [../docs/api.md](../docs/api.md); the design is [../docs/architecture.md](../docs/architecture.md).
 
 ## Requirements
@@ -33,7 +33,7 @@ password `Expenso@2026` (list in [../docs/api.md](../docs/api.md#demo-accounts))
 | `npm run build` then `npm start` | compile to `dist/` and run it (production) |
 | `npm run typecheck` | TypeScript, no output |
 | `npm test` | 66 integration tests against the database `expenso_test` (created and migrated for each run) |
-| `npm run db:generate` | new SQL migration from `src/db/schema.ts` into `drizzle/` |
+| `npm run db:generate` | new SQL migration from `prisma/schema.prisma` into `prisma/migrations/` (review, then `db:migrate`) |
 | `npm run db:migrate` / `db:seed` | apply migrations / load the demo |
 | `npx tsx scripts/export-once.ts <scope> <trip ref> [member]` | build one export of a seeded trip, for checking layouts |
 | `scripts/instance.sh <name> <port> [seed]` | an extra instance on its own database `expenso_<name>` and storage |
@@ -65,12 +65,12 @@ src/
   index.ts            HTTP server, Socket.IO, scheduler and export worker start-up
   app.ts              Express app: security headers, CORS, JSON, routers, console hosting
   config.ts           environment (zod), with production guards
-  db/                 schema, client, migrate, seed, demo receipts
+  db/                 Prisma client, migrate, seed, demo receipts
   lib/                auth, context and transactions, audit, notify, push, mailer, storage, realtime, time, money
   modules/            domain rules; trips, locations, expenses, finance, exports, admin, auth
   jobs/scheduler.ts   automatic starts, Extended, reminders, invite reminders, daily digest
   routes/             auth, member, finance, admin, exports, audit
-drizzle/              SQL migrations
+prisma/               schema.prisma and SQL migrations (0_init is the baseline of the old Drizzle migrations)
 assets/               fonts (Manrope, JetBrains Mono) and the Xelements mark for PDFs
 test/                 integration tests (Vitest + Supertest)
 ```

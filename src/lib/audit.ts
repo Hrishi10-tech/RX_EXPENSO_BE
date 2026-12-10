@@ -1,4 +1,4 @@
-import { schema } from '../db/client.js';
+import { Prisma } from '../db/client.js';
 import type { Ctx } from './context.js';
 
 export interface AuditEntry {
@@ -14,7 +14,7 @@ export interface AuditEntry {
 
 /** NFR-11: every create, edit and delete, lifecycle change, budget change, verification, payment, export and role change. */
 export async function audit(ctx: Ctx, e: AuditEntry) {
-  await ctx.tx.insert(schema.auditLog).values({
+  await ctx.tx.auditLog.create({ data: {
     at: ctx.now,
     actorId: ctx.actor.id,
     actorLabel: ctx.actor.name,
@@ -23,10 +23,10 @@ export async function audit(ctx: Ctx, e: AuditEntry) {
     entityId: e.entityId ?? null,
     tripId: e.tripId ?? null,
     memberUserId: e.memberUserId ?? null,
-    before: e.before === undefined ? null : clean(e.before),
-    after: e.after === undefined ? null : clean(e.after),
-    meta: { client: ctx.actor.client, ...(e.meta ?? {}) },
-  });
+    before: e.before === undefined ? Prisma.DbNull : clean(e.before),
+    after: e.after === undefined ? Prisma.DbNull : clean(e.after),
+    meta: { client: ctx.actor.client, ...(e.meta ?? {}) } as Prisma.InputJsonObject,
+  } });
 }
 
 function clean(v: unknown) {

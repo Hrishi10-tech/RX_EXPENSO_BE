@@ -2,21 +2,18 @@
  * What the mobile app receives. Everything here is filtered on the server by the viewer (FR-ROLE-01..04):
  * private budgets, private expenses and their totals never leave the server for anyone else.
  */
-import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
-import { schema, type Q } from '../../db/client.js';
+import { one, Prisma, type Q } from '../../db/client.js';
 import type { Ctx } from '../../lib/context.js';
 import { forbidden } from '../../lib/errors.js';
 import { calendarDays, humanDuration, istDate } from '../../lib/time.js';
 import {
-  activeBudgets, budgetView, claimTotals, getMember, getMembers, getTrip, isAccepted, isRunning, notDeleted, userNames, visibleTo,
+  activeBudgets, budgetView, claimTotals, getMember, getMembers, getTrip, isAccepted, isRunning, notDeleted, userNames, visibleTo, visibleToSql,
   type Expense, type Member, type Trip,
 } from '../domain.js';
 import { overlappingTrips } from './service.js';
 import { tripWindow } from '../locations/service.js';
 
-const { trips, tripMembers, expenses, attachments, expenseMessages, locations, users, departments, auditLog, payments } = schema;
-
-type AttachmentRow = typeof attachments.$inferSelect;
+type AttachmentRow = NonNullable<Awaited<ReturnType<Q['attachment']['findFirst']>>>;
 export function attachmentDto(a: AttachmentRow) {
   return {
     id: a.id, clientId: a.clientId, kind: a.kind, name: a.originalName, mime: a.mime, size: a.sizeBytes, width: a.width, height: a.height,
@@ -28,7 +25,7 @@ export function attachmentDto(a: AttachmentRow) {
 export async function attachmentsFor(q: Q, expenseIds: string[]) {
   const map = new Map<string, AttachmentRow[]>();
   if (!expenseIds.length) return map;
-  const rows = await q.select().from(attachments).where(and(inArray(attachments.expenseId, expenseIds), isNull(attachments.deletedAt))).orderBy(asc(attachments.createdAt));
+  const rows = await q.attachment.findMany({ where: { expenseId: { in: expenseIds }, deletedAt: null }, orderBy: { createdAt: 'asc' } });
   for (const r of rows) {
     if (r.kind === 'document' && !r.visibleToMember) continue;
     const list = map.get(r.expenseId!) ?? [];
@@ -56,8 +53,8 @@ export type ExpenseDto = ReturnType<typeof expenseDto>;
 
 export async function messageCounts(q: Q, expenseIds: string[]) {
   if (!expenseIds.length) return new Map<string, number>();
-  const rows = await q.select({ id: expenseMessages.expenseId, c: sql<number>`count(*)` }).from(expenseMessages).where(inArray(expenseMessages.expenseId, expenseIds)).groupBy(expenseMessages.expenseId);
-  return new Map(rows.map(r => [r.id, Number(r.c)]));
+  const rows = await q.expenseMessage.groupBy({ by: ['expenseId'], where: { expenseId: { in: expenseIds } }, _count: { _all: true } });
+  return new Map(rows.map(r => [r.expenseId, Number(r._count._all)]));
 }
 
 function memberDto(m: Member, trip: Trip, names: Map<string, { name: string; employeeCode: string }>) {
@@ -80,13 +77,13 @@ export function dayOf(trip: Trip, now: Date) {
 
 /** Visible spend and totals for a viewer, computed only from what they may see (FR-ROLE-04). */
 async function visibleTotals(q: Q, tripId: string, viewerId: string) {
-  const r = await q.select({
-    visible: sql<number>`coalesce(sum(${expenses.amountPaise}), 0)`,
-    mine: sql<number>`coalesce(sum(case when ${expenses.userId} = ${viewerId} then ${expenses.amountPaise} else 0 end), 0)`,
-    choose: sql<number>`count(*) filter (where ${expenses.userId} = ${viewerId} and ${expenses.needsBudgetChoice})`,
-    queries: sql<number>`count(*) filter (where ${expenses.userId} = ${viewerId} and ${expenses.verification} = 'query')`,
-  }).from(expenses).where(and(eq(expenses.tripId, tripId), notDeleted, visibleTo(viewerId)));
-  return r[0];
+  const r = await one<{ visible: number; mine: number; choose: number; queries: number }>(q, Prisma.sql`select
+    coalesce(sum(e.amount_paise), 0) visible,
+    coalesce(sum(case when e.user_id = ${viewerId}::uuid then e.amount_paise else 0 end), 0) mine,
+    count(*) filter (where e.user_id = ${viewerId}::uuid and e.needs_budget_choice) choose,
+    count(*) filter (where e.user_id = ${viewerId}::uuid and e.verification = 'query') queries
+    from expenses e where e.trip_id = ${tripId}::uuid and e.deleted_at is null and ${visibleToSql(viewerId)}`);
+  return r!;
 }
 
 async function visibleBudgets(q: Q, tripId: string, viewerId: string) {
@@ -99,10 +96,11 @@ async function visibleBudgets(q: Q, tripId: string, viewerId: string) {
 /** FR-TRIP-05: the home screen groups. */
 export async function myTrips(ctx: Ctx) {
   const uid = ctx.actor.id!;
-  const rows = await ctx.tx.select({ t: trips, m: tripMembers }).from(tripMembers).innerJoin(trips, eq(trips.id, tripMembers.tripId))
-    .where(and(eq(tripMembers.userId, uid), inArray(tripMembers.joinStatus, ['invited', 'accepted']))).orderBy(desc(trips.scheduledStart));
+  const rows = await ctx.tx.tripMember.findMany({
+    where: { userId: uid, joinStatus: { in: ['invited', 'accepted'] } }, include: { trip: true }, orderBy: { trip: { scheduledStart: 'desc' } },
+  });
   const out = { invitations: [] as unknown[], scheduled: [] as unknown[], active: [] as unknown[], closed: [] as unknown[] };
-  for (const { t, m } of rows) {
+  for (const { trip: t, ...m } of rows) {
     if (m.joinStatus === 'invited' && !(t.status === 'scheduled' || t.status === 'active' || t.status === 'extended')) continue;
     const ms = await getMembers(ctx.tx, t.id);
     const names = await userNames(ctx.tx, [...ms.map(x => x.userId), t.ownerId]);
@@ -161,14 +159,14 @@ export async function tripSnapshot(ctx: Ctx, tripId: string) {
   }
   const ms = await getMembers(ctx.tx, tripId);
   const visibleMembers = ms.filter(m => m.joinStatus === 'accepted' || m.joinStatus === 'invited' || m.joinStatus === 'declined');
-  const exps = await ctx.tx.select().from(expenses).where(and(eq(expenses.tripId, tripId), notDeleted, visibleTo(uid))).orderBy(desc(expenses.spentAt));
+  const exps = await ctx.tx.expense.findMany({ where: { tripId, ...notDeleted, ...visibleTo(uid) }, orderBy: { spentAt: 'desc' } });
   const names = await userNames(ctx.tx, [...ms.map(m => m.userId), ...exps.map(e => e.userId), trip.ownerId]);
   const files = await attachmentsFor(ctx.tx, exps.map(e => e.id));
   const msgs = await messageCounts(ctx.tx, exps.filter(e => e.userId === uid).map(e => e.id));
-  const locs = await ctx.tx.select().from(locations).where(and(eq(locations.tripId, tripId), isNull(locations.deletedAt))).orderBy(asc(locations.arrivalDate), asc(locations.createdAt));
+  const locs = await ctx.tx.location.findMany({ where: { tripId, deletedAt: null }, orderBy: [{ arrivalDate: 'asc' }, { createdAt: 'asc' }] });
   const visibleTotal = exps.reduce((s, e) => s + e.amountPaise, 0);
-  const allCounts = await ctx.tx.select({ id: expenses.locationId, c: sql<number>`count(*)` }).from(expenses).where(and(eq(expenses.tripId, tripId), notDeleted)).groupBy(expenses.locationId);
-  const inUse = new Set(allCounts.filter(r => Number(r.c) > 0).map(r => r.id));
+  const allCounts = await ctx.tx.expense.groupBy({ by: ['locationId'], where: { tripId, ...notDeleted }, _count: { _all: true } });
+  const inUse = new Set(allCounts.filter(r => Number(r._count._all) > 0).map(r => r.locationId));
   const locDtos = locs.map(l => {
     const le = exps.filter(e => e.locationId === l.id);
     const total = le.reduce((s, e) => s + e.amountPaise, 0);
@@ -185,7 +183,7 @@ export async function tripSnapshot(ctx: Ctx, tripId: string) {
   const claim = await claimTotals(ctx.tx, tripId, uid);
   const live = trip.status === 'scheduled' || trip.status === 'active' || trip.status === 'extended';
   const isOwner = trip.ownerId === uid;
-  const anyExpense = await ctx.tx.select({ c: sql<number>`count(*)` }).from(expenses).where(and(eq(expenses.tripId, tripId), notDeleted));
+  const anyExpense = await ctx.tx.expense.count({ where: { tripId, ...notDeleted } });
   const myExpenseCount = claim.count;
   const resumeUntil = me!.actualEnd && me!.endMethod === 'member' ? new Date(me!.actualEnd.getTime() + 30 * 60000) : null;
   return {
@@ -213,7 +211,7 @@ export async function tripSnapshot(ctx: Ctx, tripId: string) {
     permissions: {
       canEdit: isOwner && live,
       canInvite: isOwner && live,
-      canCancel: isOwner && live && (trip.status === 'scheduled' || Number(anyExpense[0].c) === 0),
+      canCancel: isOwner && live && (trip.status === 'scheduled' || anyExpense === 0),
       canStart: live && !me!.actualStart,
       canEnd: isRunning(me),
       canResume: !!resumeUntil && resumeUntil > ctx.now,
@@ -230,11 +228,11 @@ export async function tripSnapshot(ctx: Ctx, tripId: string) {
 /** One location and its visible expenses by date (FR-LOC-04). */
 export async function locationView(ctx: Ctx, locationId: string) {
   const uid = ctx.actor.id!;
-  const l = (await ctx.tx.select().from(locations).where(and(eq(locations.id, locationId), isNull(locations.deletedAt))))[0];
+  const l = await ctx.tx.location.findFirst({ where: { id: locationId, deletedAt: null } });
   if (!l) throw forbidden('Location not found.', 'not_found');
   const me = await getMember(ctx.tx, l.tripId, uid);
   if (!isAccepted(me)) throw forbidden('You are not a member of this trip.', 'not_member');
-  const exps = await ctx.tx.select().from(expenses).where(and(eq(expenses.locationId, l.id), notDeleted, visibleTo(uid))).orderBy(desc(expenses.spentAt));
+  const exps = await ctx.tx.expense.findMany({ where: { locationId: l.id, ...notDeleted, ...visibleTo(uid) }, orderBy: { spentAt: 'desc' } });
   const names = await userNames(ctx.tx, exps.map(e => e.userId));
   const files = await attachmentsFor(ctx.tx, exps.map(e => e.id));
   const days = new Map<string, ExpenseDto[]>();
@@ -254,7 +252,7 @@ export async function locationView(ctx: Ctx, locationId: string) {
 /** Expense detail with receipts, query thread and history for its member (FR-EXP, M10). Others see pool expenses without threads. */
 export async function expenseView(ctx: Ctx, expenseId: string, finance = false) {
   const uid = ctx.actor.id!;
-  const e = (await ctx.tx.select().from(expenses).where(and(eq(expenses.id, expenseId), notDeleted)))[0];
+  const e = await ctx.tx.expense.findFirst({ where: { id: expenseId, ...notDeleted } });
   if (!e) throw forbidden('Expense not found.', 'not_found');
   if (!finance) {
     const me = await getMember(ctx.tx, e.tripId, uid);
@@ -263,16 +261,16 @@ export async function expenseView(ctx: Ctx, expenseId: string, finance = false) 
   const privileged = finance || e.userId === uid;
   const names = await userNames(ctx.tx, [e.userId]);
   const files = (await attachmentsFor(ctx.tx, [e.id])).get(e.id) ?? [];
-  const thread = privileged ? await ctx.tx.select({ m: expenseMessages, name: users.name }).from(expenseMessages).innerJoin(users, eq(users.id, expenseMessages.authorId)).where(eq(expenseMessages.expenseId, e.id)).orderBy(asc(expenseMessages.createdAt)) : [];
-  const history = privileged ? await ctx.tx.select().from(auditLog).where(eq(auditLog.entityId, e.id)).orderBy(desc(auditLog.at)) : [];
-  const loc = (await ctx.tx.select().from(locations).where(eq(locations.id, e.locationId)))[0];
+  const thread = privileged ? await ctx.tx.expenseMessage.findMany({ where: { expenseId: e.id }, include: { author: { select: { name: true } } }, orderBy: { createdAt: 'asc' } }) : [];
+  const history = privileged ? await ctx.tx.auditLog.findMany({ where: { entityId: e.id }, orderBy: { at: 'desc' } }) : [];
+  const loc = await ctx.tx.location.findUnique({ where: { id: e.locationId } });
   const trip = await getTrip(ctx.tx, e.tripId);
   const member = await getMember(ctx.tx, e.tripId, e.userId);
   return {
     expense: expenseDto(e, { viewerId: finance ? null : uid, finance, names, files, messages: thread.length }),
     location: loc ? { id: loc.id, city: loc.city, venue: loc.venue } : null,
     trip: { id: trip.id, ref: trip.ref, name: trip.name, status: trip.status },
-    thread: thread.map(({ m, name }) => ({ id: m.id, side: m.side, kind: m.kind, body: m.body, authorId: m.authorId, authorName: name, createdAt: m.createdAt, attachments: files.filter(f => f.messageId === m.id).map(attachmentDto) })),
+    thread: thread.map(m => ({ id: m.id, side: m.side, kind: m.kind, body: m.body, authorId: m.authorId, authorName: m.author.name, createdAt: m.createdAt, attachments: files.filter(f => f.messageId === m.id).map(attachmentDto) })),
     history: history.map(h => ({ at: h.at, action: h.action, actor: h.actorLabel, before: h.before, after: h.after })),
     canEdit: e.userId === uid && e.mgrStatus !== 'rejected' && !['verified', 'rejected'].includes(e.verification) && member?.claimStatus !== 'reimbursed' && (!member?.actualEnd || e.verification === 'query' || e.mgrStatus === 'awaiting' || e.mgrStatus === 'query'),
   };
@@ -284,13 +282,12 @@ export async function expenseView(ctx: Ctx, expenseId: string, finance = false) 
  */
 export async function myClaims(ctx: Ctx) {
   const uid = ctx.actor.id!;
-  const rows = await ctx.tx.select({ t: trips, m: tripMembers }).from(tripMembers).innerJoin(trips, eq(trips.id, tripMembers.tripId))
-    .where(and(eq(tripMembers.userId, uid), eq(tripMembers.joinStatus, 'accepted'))).orderBy(desc(trips.scheduledStart));
+  const rows = await ctx.tx.tripMember.findMany({ where: { userId: uid, joinStatus: 'accepted' }, include: { trip: true }, orderBy: { trip: { scheduledStart: 'desc' } } });
   const items = [];
-  for (const { t, m } of rows) {
+  for (const { trip: t, ...m } of rows) {
     const totals = await claimTotals(ctx.tx, t.id, uid);
     if (totals.count === 0) continue;
-    const last = (await ctx.tx.select({ d: sql<string | null>`max(${payments.paidOn})` }).from(payments).where(and(eq(payments.tripId, t.id), eq(payments.memberUserId, uid))))[0]?.d ?? null;
+    const last = (await one<{ d: string | null }>(ctx.tx, Prisma.sql`select max(paid_on)::text d from payments where trip_id = ${t.id}::uuid and member_user_id = ${uid}::uuid`))?.d ?? null;
     items.push({
       tripId: t.id, ref: t.ref, name: t.name, tripStatus: t.status, startDate: t.scheduledStart, status: m.claimStatus, statusAt: m.claimStatusAt,
       totalPaise: totals.totalPaise, reimbursablePaise: totals.reimbursablePaise, paidPaise: totals.paidPaise, balancePaise: totals.balancePaise,
@@ -314,13 +311,13 @@ export async function myClaim(ctx: Ctx, tripId: string) {
   if (!isAccepted(me)) throw forbidden('You are not a member of this trip.', 'not_member');
   const trip = await getTrip(ctx.tx, tripId);
   const totals = await claimTotals(ctx.tx, tripId, uid);
-  const pays = await ctx.tx.select().from(payments).where(and(eq(payments.tripId, tripId), eq(payments.memberUserId, uid))).orderBy(asc(payments.paidOn));
+  const pays = await ctx.tx.payment.findMany({ where: { tripId, memberUserId: uid }, orderBy: { paidOn: 'asc' } });
   const proofIds = pays.map(p => p.proofAttachmentId).filter((x): x is string => !!x);
-  const proofs = proofIds.length ? await ctx.tx.select().from(attachments).where(inArray(attachments.id, proofIds)) : [];
-  const exps = await ctx.tx.select().from(expenses).where(and(eq(expenses.tripId, tripId), eq(expenses.userId, uid), notDeleted)).orderBy(desc(expenses.spentAt));
+  const proofs = proofIds.length ? await ctx.tx.attachment.findMany({ where: { id: { in: proofIds } } }) : [];
+  const exps = await ctx.tx.expense.findMany({ where: { tripId, userId: uid, ...notDeleted }, orderBy: { spentAt: 'desc' } });
   const names = await userNames(ctx.tx, [uid]);
   const files = await attachmentsFor(ctx.tx, exps.map(e => e.id));
-  const docs = await ctx.tx.select().from(attachments).where(and(eq(attachments.tripId, tripId), eq(attachments.kind, 'document'), eq(attachments.memberUserId, uid), eq(attachments.visibleToMember, true), isNull(attachments.deletedAt)));
+  const docs = await ctx.tx.attachment.findMany({ where: { tripId, kind: 'document', memberUserId: uid, visibleToMember: true, deletedAt: null } });
   return {
     trip: { id: trip.id, ref: trip.ref, name: trip.name, status: trip.status },
     status: me!.claimStatus, statusAt: me!.claimStatusAt, reopenedAt: me!.reopenedAt, reopenReason: me!.reopenReason, totals,
@@ -331,6 +328,5 @@ export async function myClaim(ctx: Ctx, tripId: string) {
 }
 
 export async function departmentName(q: Q, id: string) {
-  return (await q.select({ name: departments.name }).from(departments).where(eq(departments.id, id)))[0]?.name ?? '';
+  return (await q.department.findUnique({ where: { id }, select: { name: true } }))?.name ?? '';
 }
-export { users };

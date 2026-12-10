@@ -3,14 +3,13 @@
  * administration entries only (users, roles and departments), so no expense data reaches them.
  */
 import type { Request, Response } from 'express';
-import { and, desc, eq, gte, ilike, inArray, lte, sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
-import { db, schema } from '../db/client.js';
+import { db, Prisma } from '../db/client.js';
 import { me } from '../lib/auth.js';
 import { parse, zDate, zId } from '../lib/http.js';
 import { inr } from '../lib/money.js';
 
-const { auditLog, trips, users, expenses, departments } = schema;
+type AuditRow = NonNullable<Awaited<ReturnType<typeof db.auditLog.findFirst>>>;
 
 const zQuery = z.object({
   tripId: zId.optional(), actorId: zId.optional(), memberId: zId.optional(), action: z.string().max(60).optional(), entity: z.string().max(30).optional(),
@@ -23,30 +22,30 @@ export function auditHandler(scope: 'finance' | 'admin') {
     const q = parse(zQuery, req.query);
     const u = me(req);
     const adminOnly = scope === 'admin' && !u.isFinance;
-    const where: SQL[] = [
-      q.tripId ? eq(auditLog.tripId, q.tripId) : sql`true`, q.actorId ? eq(auditLog.actorId, q.actorId) : sql`true`,
-      q.memberId ? eq(auditLog.memberUserId, q.memberId) : sql`true`, q.action ? ilike(auditLog.action, `${q.action}%`) : sql`true`,
-      q.entity ? eq(auditLog.entity, q.entity) : sql`true`, q.client ? sql`${auditLog.meta}->>'client' = ${q.client}` : sql`true`,
-      q.from ? gte(auditLog.at, new Date(`${q.from}T00:00:00+05:30`)) : sql`true`, q.to ? lte(auditLog.at, new Date(`${q.to}T23:59:59.999+05:30`)) : sql`true`,
-      adminOnly ? inArray(auditLog.entity, ['user', 'department']) : sql`true`,
+    const where: Prisma.AuditLogWhereInput[] = [
+      q.tripId ? { tripId: q.tripId } : {}, q.actorId ? { actorId: q.actorId } : {},
+      q.memberId ? { memberUserId: q.memberId } : {}, q.action ? { action: { startsWith: q.action, mode: 'insensitive' } } : {},
+      q.entity ? { entity: q.entity } : {}, q.client ? { meta: { path: ['client'], equals: q.client } } : {},
+      q.from ? { at: { gte: new Date(`${q.from}T00:00:00+05:30`) } } : {}, q.to ? { at: { lte: new Date(`${q.to}T23:59:59.999+05:30`) } } : {},
+      adminOnly ? { entity: { in: ['user', 'department'] } } : {},
     ];
     if (q.q?.trim()) {
-      const like = `%${q.q.trim()}%`;
-      where.push(sql`(${auditLog.actorLabel} ilike ${like} or ${auditLog.action} ilike ${like}
-        or exists (select 1 from trips t where t.id = ${auditLog.tripId} and (t.name ilike ${like} or t.ref ilike ${like}))
-        or exists (select 1 from users m where m.id = ${auditLog.memberUserId} and m.name ilike ${like}))`);
+      const like = { contains: q.q.trim(), mode: 'insensitive' as const };
+      where.push({ OR: [{ actorLabel: like }, { action: like }, { trip: { OR: [{ name: like }, { ref: like }] } }, { memberUser: { name: like } }] });
     }
-    const cond = and(...where);
+    const cond: Prisma.AuditLogWhereInput = { AND: where };
     const limit = q.format === 'csv' ? 50000 : q.pageSize;
-    const rows = await db.select({ a: auditLog, ref: trips.ref, tripName: trips.name }).from(auditLog).leftJoin(trips, eq(trips.id, auditLog.tripId)).where(cond)
-      .orderBy(desc(auditLog.at), desc(auditLog.id)).limit(limit).offset(q.format === 'csv' ? 0 : (q.page - 1) * limit);
-    const total = q.format === 'csv' ? rows.length : Number((await db.select({ c: sql<number>`count(*)` }).from(auditLog).where(cond))[0].c);
-    const labels = await itemLabels(rows.map(r => r.a));
+    const rows = await db.auditLog.findMany({
+      where: cond, include: { trip: { select: { ref: true, name: true } } },
+      orderBy: [{ at: 'desc' }, { id: 'desc' }], take: limit, skip: q.format === 'csv' ? 0 : (q.page - 1) * limit,
+    });
+    const total = q.format === 'csv' ? rows.length : await db.auditLog.count({ where: cond });
+    const labels = await itemLabels(rows);
     const nameOf = labels.people;
-    const items = rows.map(({ a, ref, tripName }) => ({
+    const items = rows.map(({ trip, ...a }) => ({
       id: a.id, at: a.at, actor: a.actorLabel, actorId: a.actorId, action: a.action, entity: a.entity, entityId: a.entityId,
       client: (a.meta as Record<string, unknown>)?.client ?? null, item: labels.item(a),
-      tripId: a.tripId, tripRef: ref, tripName, memberUserId: a.memberUserId, member: a.memberUserId ? nameOf.get(a.memberUserId) ?? '' : '',
+      tripId: a.tripId, tripRef: trip?.ref ?? null, tripName: trip?.name ?? null, memberUserId: a.memberUserId, member: a.memberUserId ? nameOf.get(a.memberUserId) ?? '' : '',
       before: a.before, after: a.after, meta: a.meta,
     }));
     if (q.format === 'csv') {
@@ -62,16 +61,16 @@ export function auditHandler(scope: 'finance' | 'admin') {
 }
 
 /** A short label for what each entry is about: the expense, the budget, the person or the department. */
-async function itemLabels(rows: Array<typeof auditLog.$inferSelect>) {
+async function itemLabels(rows: AuditRow[]) {
   const expIds = [...new Set(rows.filter(r => r.entity === 'expense' && r.entityId).map(r => r.entityId!))];
   const userIds = [...new Set(rows.flatMap(r => [r.memberUserId, r.entity === 'user' ? r.entityId : null]).filter((x): x is string => !!x))];
   const deptIds = [...new Set(rows.filter(r => r.entity === 'department' && r.entityId).map(r => r.entityId!))];
-  const exps = expIds.length ? await db.select({ id: expenses.id, d: expenses.description, a: expenses.amountPaise }).from(expenses).where(inArray(expenses.id, expIds)) : [];
-  const people = userIds.length ? await db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, userIds)) : [];
-  const depts = deptIds.length ? await db.select({ id: departments.id, name: departments.name }).from(departments).where(inArray(departments.id, deptIds)) : [];
+  const exps = expIds.length ? (await db.expense.findMany({ where: { id: { in: expIds } }, select: { id: true, description: true, amountPaise: true } })).map(e => ({ id: e.id, d: e.description, a: e.amountPaise })) : [];
+  const people = userIds.length ? await db.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true } }) : [];
+  const depts = deptIds.length ? await db.department.findMany({ where: { id: { in: deptIds } }, select: { id: true, name: true } }) : [];
   const peopleMap = new Map(people.map(p => [p.id, p.name]));
   const str = (o: unknown, k: string) => (o && typeof o === 'object' && k in o ? String((o as Record<string, unknown>)[k] ?? '') : '');
-  const item = (r: typeof auditLog.$inferSelect): string => {
+  const item = (r: AuditRow): string => {
     const who = r.memberUserId ? peopleMap.get(r.memberUserId) ?? '' : '';
     switch (r.entity) {
       case 'expense': { const e = exps.find(x => x.id === r.entityId); return e ? `${e.d} · ${inr(e.a)}` : str(r.after, 'description') || str(r.before, 'description') || `Expense${who ? ` · ${who}` : ''}`; }

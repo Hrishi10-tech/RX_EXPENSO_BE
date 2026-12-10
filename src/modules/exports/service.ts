@@ -6,9 +6,8 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { config } from '../../config.js';
-import { db, schema } from '../../db/client.js';
+import { dateOnly, db, lockRows, one, Prisma, rows, type Q } from '../../db/client.js';
 import { audit } from '../../lib/audit.js';
 import { SYSTEM, withTx, type Ctx } from '../../lib/context.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
@@ -25,8 +24,7 @@ import { ExportFileError, buildStatementPdf } from './pdf.js';
 import { buildStatementXlsx } from './xlsx.js';
 import { ZipSourceError, writeZip, type ZipItem } from './zip.js';
 
-const { exportsTable, locations, users, trips } = schema;
-type ExportRow = typeof exportsTable.$inferSelect;
+type ExportRow = NonNullable<Awaited<ReturnType<Q['export']['findFirst']>>>;
 
 export interface ExportRequest extends ExportLimit {
   scope: Scope;
@@ -51,7 +49,7 @@ async function validate(ctx: Ctx, tripId: string, r: ExportRequest) {
     if (!isAccepted(await getMember(ctx.tx, tripId, r.memberUserId))) throw badRequest('validation', 'That person is not a member of this trip.', [{ field: 'memberUserId', message: 'Not a member.' }]);
   }
   if (r.locationId) {
-    const l = (await ctx.tx.select().from(locations).where(eq(locations.id, r.locationId)))[0];
+    const l = await ctx.tx.location.findUnique({ where: { id: r.locationId } });
     if (!l || l.tripId !== tripId) throw badRequest('validation', 'Pick a location of this trip.', [{ field: 'locationId', message: 'Unknown location.' }]);
   }
   if (r.dateFrom && r.dateTo && r.dateFrom > r.dateTo) throw badRequest('validation', 'The start date is after the end date.', [{ field: 'dateTo', message: 'Must be on or after the start date.' }]);
@@ -156,11 +154,11 @@ export async function requestExport(ctx: Ctx, tripId: string, r: ExportRequest, 
   const formats = normalizeFormats(r.scope, r.formats);
   const d = await loadWith(ctx.tx, tripId, loadOptions(r, ctx.actor.name, via));
   const p = plan(d, r.scope, formats);
-  const [row] = await ctx.tx.insert(exportsTable).values({
+  const row = await ctx.tx.export.create({ data: {
     tripId, requestedBy: ctx.actor.id!, requestedVia: via, scope: r.scope, memberUserId: r.scope === 'member' ? r.memberUserId! : null, formats,
-    locationId: r.locationId ?? null, dateFrom: r.dateFrom ?? null, dateTo: r.dateTo ?? null, provisional: p.provisional, status: 'queued',
+    locationId: r.locationId ?? null, dateFrom: r.dateFrom ? dateOnly(r.dateFrom) : null, dateTo: r.dateTo ? dateOnly(r.dateTo) : null, provisional: p.provisional, status: 'queued',
     missingReceipts: d.missingReceipts.length, createdAt: ctx.now,
-  }).returning();
+  } });
   await audit(ctx, {
     action: 'export.request', entity: 'export', entityId: row.id, tripId, memberUserId: row.memberUserId,
     meta: { scope: r.scope, formats, via, provisional: p.provisional, limit: d.limitLabel, missingReceipts: d.missingReceipts.length },
@@ -174,14 +172,14 @@ export async function logDeviceExport(ctx: Ctx, tripId: string, x: { clientId?: 
   const trip = await getTrip(ctx.tx, tripId);
   if (!isAccepted(await getMember(ctx.tx, tripId, ctx.actor.id!))) throw forbidden('You are not a member of this trip.', 'not_member');
   if (x.clientId) {
-    const prior = (await ctx.tx.select().from(exportsTable).where(and(eq(exportsTable.requestedBy, ctx.actor.id!), eq(exportsTable.clientId, x.clientId))))[0];
+    const prior = await ctx.tx.export.findUnique({ where: { requestedBy_clientId: { requestedBy: ctx.actor.id!, clientId: x.clientId } } });
     if (prior) return { ...prior, idempotent: true };
   }
-  const [row] = await ctx.tx.insert(exportsTable).values({
+  const row = await ctx.tx.export.create({ data: {
     clientId: x.clientId ?? null, tripId, requestedBy: ctx.actor.id!, requestedVia: 'mobile', scope: 'member', memberUserId: ctx.actor.id!, formats: x.formats,
-    locationId: x.locationId ?? null, dateFrom: x.dateFrom ?? null, dateTo: x.dateTo ?? null, provisional: x.provisional, status: 'ready',
+    locationId: x.locationId ?? null, dateFrom: x.dateFrom ? dateOnly(x.dateFrom) : null, dateTo: x.dateTo ? dateOnly(x.dateTo) : null, provisional: x.provisional, status: 'ready',
     files: x.files.map(f => ({ ...f, onDevice: true })), createdAt: x.builtAt, startedAt: x.builtAt, finishedAt: x.builtAt,
-  }).returning();
+  } });
   await audit(ctx, { action: 'export.device', entity: 'export', entityId: row.id, tripId, memberUserId: ctx.actor.id, meta: { formats: x.formats, provisional: x.provisional, builtAt: x.builtAt.toISOString() } });
   ctx.after.push(() => { void announce(row.id); tripChanged(trip.id, 'export'); });
   return { ...row, idempotent: false };
@@ -191,7 +189,7 @@ interface DtoExtra { tripRef?: string; tripName?: string; requestedByName?: stri
 interface StoredFile { format: Format; name: string; key?: string; size: number; onDevice?: boolean }
 
 export function exportDto(x: ExportRow, e: DtoExtra = {}) {
-  const files = (x.files as StoredFile[]) ?? [];
+  const files = (x.files as unknown as StoredFile[]) ?? [];
   const prog = progress.get(x.id);
   const limit = [e.locationCity, x.dateFrom && x.dateTo ? `${x.dateFrom} to ${x.dateTo}` : x.dateFrom ? `from ${x.dateFrom}` : x.dateTo ? `up to ${x.dateTo}` : null].filter(Boolean).join(', ');
   return {
@@ -211,11 +209,11 @@ export type ExportDto = ReturnType<typeof exportDto>;
 async function decorate(rows: ExportRow[]) {
   if (!rows.length) return [];
   const tIds = [...new Set(rows.map(r => r.tripId))];
-  const ts = await db.select({ id: trips.id, ref: trips.ref, name: trips.name }).from(trips).where(inArray(trips.id, tIds));
+  const ts = await db.trip.findMany({ where: { id: { in: tIds } }, select: { id: true, ref: true, name: true } });
   const uIds = [...new Set(rows.flatMap(r => [r.requestedBy, r.memberUserId]).filter((x): x is string => !!x))];
-  const us = uIds.length ? await db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, uIds)) : [];
+  const us = uIds.length ? await db.user.findMany({ where: { id: { in: uIds } }, select: { id: true, name: true } }) : [];
   const lIds = [...new Set(rows.map(r => r.locationId).filter((x): x is string => !!x))];
-  const ls = lIds.length ? await db.select({ id: locations.id, city: locations.city }).from(locations).where(inArray(locations.id, lIds)) : [];
+  const ls = lIds.length ? await db.location.findMany({ where: { id: { in: lIds } }, select: { id: true, city: true } }) : [];
   return rows.map(r => exportDto(r, {
     tripRef: ts.find(t => t.id === r.tripId)?.ref, tripName: ts.find(t => t.id === r.tripId)?.name,
     requestedByName: us.find(u => u.id === r.requestedBy)?.name, memberName: r.memberUserId ? us.find(u => u.id === r.memberUserId)?.name ?? null : null,
@@ -224,7 +222,7 @@ async function decorate(rows: ExportRow[]) {
 }
 
 export async function getExport(id: string) {
-  const x = (await db.select().from(exportsTable).where(eq(exportsTable.id, id)))[0];
+  const x = await db.export.findUnique({ where: { id } });
   if (!x) throw notFound('Export');
   return x;
 }
@@ -232,25 +230,28 @@ export async function exportView(id: string) { return (await decorate([await get
 
 /** W08·d export centre and W04·e trip export log: newest first, web and mobile. */
 export async function listExports(f: { tripId?: string; status?: string; via?: string; scope?: string; requestedBy?: string; q?: string; page?: number; pageSize?: number }) {
-  const where = and(
-    f.tripId ? eq(exportsTable.tripId, f.tripId) : sql`true`,
-    f.status === 'provisional' ? eq(exportsTable.provisional, true) : f.status === 'final' ? and(eq(exportsTable.provisional, false), eq(exportsTable.status, 'ready')) : f.status ? eq(exportsTable.status, f.status as ExportRow['status']) : sql`true`,
-    f.via ? eq(exportsTable.requestedVia, f.via) : sql`true`,
-    f.scope ? eq(exportsTable.scope, f.scope as Scope) : sql`true`,
-    f.requestedBy ? eq(exportsTable.requestedBy, f.requestedBy) : sql`true`,
-    f.q?.trim() ? sql`(exists (select 1 from trips t where t.id = ${exportsTable.tripId} and (t.name ilike ${'%' + f.q.trim() + '%'} or t.ref ilike ${'%' + f.q.trim() + '%'}))
-      or exists (select 1 from users u where u.id in (${exportsTable.requestedBy}, ${exportsTable.memberUserId}) and u.name ilike ${'%' + f.q.trim() + '%'})
-      or ${exportsTable.files}::text ilike ${'%' + f.q.trim() + '%'})` : sql`true`,
-  );
+  const where = Prisma.join([
+    f.tripId ? Prisma.sql`x.trip_id = ${f.tripId}::uuid` : Prisma.sql`true`,
+    f.status === 'provisional' ? Prisma.sql`x.provisional` : f.status === 'final' ? Prisma.sql`(not x.provisional and x.status = 'ready')` : f.status ? Prisma.sql`x.status::text = ${f.status}` : Prisma.sql`true`,
+    f.via ? Prisma.sql`x.requested_via = ${f.via}` : Prisma.sql`true`,
+    f.scope ? Prisma.sql`x.scope::text = ${f.scope}` : Prisma.sql`true`,
+    f.requestedBy ? Prisma.sql`x.requested_by = ${f.requestedBy}::uuid` : Prisma.sql`true`,
+    f.q?.trim() ? Prisma.sql`(exists (select 1 from trips t where t.id = x.trip_id and (t.name ilike ${'%' + f.q.trim() + '%'} or t.ref ilike ${'%' + f.q.trim() + '%'}))
+      or exists (select 1 from users u where u.id in (x.requested_by, x.member_user_id) and u.name ilike ${'%' + f.q.trim() + '%'})
+      or x.files::text ilike ${'%' + f.q.trim() + '%'})` : Prisma.sql`true`,
+  ], ' and ');
   const size = f.pageSize ?? 50, page = f.page ?? 1;
-  const rows = await db.select().from(exportsTable).where(where).orderBy(desc(exportsTable.createdAt)).limit(size).offset((page - 1) * size);
-  const total = Number((await db.select({ c: sql<number>`count(*)` }).from(exportsTable).where(where))[0].c);
-  return { items: await decorate(rows), total, page, pageSize: size };
+  // Filter and page in SQL (the search reaches into trips, users and the files JSON), then load those rows in that order.
+  const ids = (await rows<{ id: string }>(db, Prisma.sql`select x.id from exports x where ${where} order by x.created_at desc limit ${size} offset ${(page - 1) * size}`)).map(r => r.id);
+  const found = await db.export.findMany({ where: { id: { in: ids } } });
+  const list = ids.map(id => found.find(x => x.id === id)).filter((x): x is ExportRow => !!x);
+  const total = Number((await one<{ c: number }>(db, Prisma.sql`select count(*) c from exports x where ${where}`))?.c ?? 0);
+  return { items: await decorate(list), total, page, pageSize: size };
 }
 
 export async function myExports(userId: string, tripId: string) {
-  const rows = await db.select().from(exportsTable).where(and(eq(exportsTable.tripId, tripId), eq(exportsTable.requestedBy, userId))).orderBy(desc(exportsTable.createdAt)).limit(50);
-  return decorate(rows);
+  const list = await db.export.findMany({ where: { tripId, requestedBy: userId }, orderBy: { createdAt: 'desc' }, take: 50 });
+  return decorate(list);
 }
 
 /** Who may fetch an export's files: finance, or the member who asked for their own claim. */
@@ -262,27 +263,29 @@ export async function openDownload(id: string, format: Format, u: { id: string; 
   const x = await getExport(id);
   if (!canDownload(x, u)) throw notFound('Export');
   if (x.status !== 'ready') throw conflict('export_not_ready', x.status === 'failed' ? 'This export failed. Retry it from the export centre.' : 'This export is still being built.');
-  const f = ((x.files as StoredFile[]) ?? []).find(y => y.format === format);
+  const f = ((x.files as unknown as StoredFile[]) ?? []).find(y => y.format === format);
   if (!f || !f.key) throw notFound('File');
   return { stream: await storage.stream(f.key), name: f.name, size: f.size, mime: MIME[format] };
 }
 
 export async function retryExport(ctx: Ctx, id: string) {
-  const x = (await ctx.tx.select().from(exportsTable).where(eq(exportsTable.id, id)).for('update'))[0];
+  await lockRows(ctx.tx, 'exports', id);
+  const x = await ctx.tx.export.findUnique({ where: { id } });
   if (!x) throw notFound('Export');
   if (x.status !== 'failed') throw conflict('not_failed', 'Only a failed export can be retried.');
-  await ctx.tx.update(exportsTable).set({ status: 'queued', error: null, files: [], startedAt: null, finishedAt: null }).where(eq(exportsTable.id, id));
+  await ctx.tx.export.update({ where: { id }, data: { status: 'queued', error: null, files: [], startedAt: null, finishedAt: null } });
   await audit(ctx, { action: 'export.retry', entity: 'export', entityId: id, tripId: x.tripId, memberUserId: x.memberUserId });
   ctx.after.push(() => { autoKick(); void announce(id); });
 }
 
 /** W08·b "Cancel export": nothing is logged, so the row goes away; a running build notices and discards its files. */
 export async function cancelExport(ctx: Ctx, id: string) {
-  const x = (await ctx.tx.select().from(exportsTable).where(eq(exportsTable.id, id)).for('update'))[0];
+  await lockRows(ctx.tx, 'exports', id);
+  const x = await ctx.tx.export.findUnique({ where: { id } });
   if (!x) throw notFound('Export');
   if (x.status === 'ready' || x.status === 'failed') throw conflict('export_done', 'This export has finished. Exports stay in the log and can’t be deleted.');
   if (x.requestedBy !== ctx.actor.id && !ctx.actor.isFinance) throw forbidden();
-  await ctx.tx.delete(exportsTable).where(eq(exportsTable.id, id));
+  await ctx.tx.export.delete({ where: { id } });
   progress.delete(id);
   ctx.after.push(() => { emitToFinance('export.removed', { id }); emitToUser(x.requestedBy, 'export.removed', { id }); tripChanged(x.tripId, 'export'); });
 }
@@ -297,7 +300,7 @@ let timer: NodeJS.Timeout | null = null;
 
 async function announce(id: string) {
   try {
-    const x = (await db.select().from(exportsTable).where(eq(exportsTable.id, id)))[0];
+    const x = await db.export.findUnique({ where: { id } });
     if (!x) return;
     const [dto] = await decorate([x]);
     if (x.requestedVia === 'web') emitToFinance('export.updated', dto);
@@ -330,19 +333,18 @@ const autoKick = () => { if (config.RUN_JOBS) void kickExports(); };
 
 /** Start the background worker: requeue builds interrupted by a restart, then poll for queued work (other instances). */
 export async function startExportWorker(pollSeconds = 10) {
-  await db.update(exportsTable).set({ status: 'queued', startedAt: null })
-    .where(and(eq(exportsTable.status, 'building'), sql`${exportsTable.startedAt} < now() - interval '15 minutes'`));
+  await db.$executeRaw`update exports set status = 'queued', started_at = null where status = 'building' and started_at < now() - interval '15 minutes'`;
   void kickExports();
   timer = setInterval(() => void kickExports(), pollSeconds * 1000);
 }
 export function stopExportWorker() { if (timer) clearInterval(timer); timer = null; }
 
 async function claimNext(): Promise<ExportRow | undefined> {
-  const r = await db.execute(sql`
+  const r = await one<{ id: string }>(db, Prisma.sql`
     update exports set status = 'building', started_at = now()
     where id = (select id from exports where status = 'queued' order by created_at for update skip locked limit 1)
     returning id`);
-  const id = (r.rows[0] as { id?: string } | undefined)?.id;
+  const id = r?.id;
   return id ? getExport(id) : undefined;
 }
 
@@ -362,7 +364,7 @@ async function build(job: ExportRow) {
   };
   try {
     report(2, 'Reading the trip');
-    const requester = (await db.select({ name: users.name }).from(users).where(eq(users.id, job.requestedBy)))[0];
+    const requester = await db.user.findUnique({ where: { id: job.requestedBy }, select: { name: true } });
     const d = await loadExportData(job.tripId, {
       scope: job.scope, memberUserId: job.memberUserId, generatedBy: requester?.name ?? 'Expenso', via: job.requestedVia,
       limit: { locationId: job.locationId, dateFrom: job.dateFrom, dateTo: job.dateTo },
@@ -414,9 +416,12 @@ async function build(job: ExportRow) {
     }
     const baseName = p.zip ? p.zip.name.replace(/\.zip$/, '') : files[0]?.name.replace(/\.(pdf|xlsx)$/, '') ?? null;
     const done = await withTx(SYSTEM, async ctx => {
-      const [row] = await ctx.tx.update(exportsTable).set({ status: 'ready', files, baseName, provisional: p.provisional, missingReceipts: d.missingReceipts.length, finishedAt: ctx.now, error: null })
-        .where(and(eq(exportsTable.id, job.id), eq(exportsTable.status, 'building'))).returning();
-      if (!row) return null;
+      const { count } = await ctx.tx.export.updateMany({
+        where: { id: job.id, status: 'building' },
+        data: { status: 'ready', files: files as unknown as Prisma.InputJsonValue, baseName, provisional: p.provisional, missingReceipts: d.missingReceipts.length, finishedAt: ctx.now, error: null },
+      });
+      if (!count) return null;
+      const row = (await ctx.tx.export.findUnique({ where: { id: job.id } }))!;
       await audit(ctx, { action: 'export.ready', entity: 'export', entityId: job.id, tripId: job.tripId, memberUserId: job.memberUserId, meta: { files: files.map(f => ({ name: f.name, size: f.size })) } });
       await notify(ctx, [job.requestedBy], {
         type: 'export.ready', tripId: job.tripId, channel: job.requestedVia === 'mobile' ? 'app' : 'web',
@@ -435,8 +440,8 @@ async function build(job: ExportRow) {
     for (const k of stored) await storage.delete(k).catch(() => undefined);
     progress.delete(job.id);
     await withTx(SYSTEM, async ctx => {
-      const [row] = await ctx.tx.update(exportsTable).set({ status: 'failed', error: message, finishedAt: ctx.now, files: [] }).where(and(eq(exportsTable.id, job.id), eq(exportsTable.status, 'building'))).returning();
-      if (!row) return;
+      const { count } = await ctx.tx.export.updateMany({ where: { id: job.id, status: 'building' }, data: { status: 'failed', error: message, finishedAt: ctx.now, files: [] } });
+      if (!count) return;
       await audit(ctx, { action: 'export.failed', entity: 'export', entityId: job.id, tripId: job.tripId, memberUserId: job.memberUserId, meta: { error: message } });
       await notify(ctx, [job.requestedBy], { type: 'export.failed', tripId: job.tripId, channel: job.requestedVia === 'mobile' ? 'app' : 'web', title: 'Export failed', body: message, data: { exportId: job.id, tripId: job.tripId } });
     }).catch(err => log.error({ err }, 'could not record export failure'));
@@ -447,8 +452,8 @@ async function build(job: ExportRow) {
 }
 
 async function stillWanted(id: string) {
-  const r = await db.select({ s: exportsTable.status }).from(exportsTable).where(eq(exportsTable.id, id));
-  return r[0]?.s === 'building';
+  const r = await db.export.findUnique({ where: { id }, select: { status: true } });
+  return r?.status === 'building';
 }
 async function discard(job: ExportRow, tmp: string, stored: string[]) {
   for (const k of stored) await storage.delete(k).catch(() => undefined);

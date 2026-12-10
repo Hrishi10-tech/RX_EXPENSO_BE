@@ -8,8 +8,7 @@ import { parse, zId } from '../lib/http.js';
 import * as ap from '../modules/approvals/service.js';
 import { generalView } from '../modules/general/service.js';
 import { expenseView } from '../modules/trips/views.js';
-import { db, schema } from '../db/client.js';
-import { eq } from 'drizzle-orm';
+import { db } from '../db/client.js';
 
 export const approvalsRouter = Router();
 approvalsRouter.use(requireAuth, requireManage);
@@ -26,8 +25,8 @@ approvalsRouter.get('/:kind/:id', async (req, res) => {
   const id = parse(zId, req.params.id);
   const k = kind(req);
   const owner = k === 'trip'
-    ? (await db.select({ u: schema.expenses.userId }).from(schema.expenses).where(eq(schema.expenses.id, id)))[0]?.u
-    : (await db.select({ u: schema.generalExpenses.userId }).from(schema.generalExpenses).where(eq(schema.generalExpenses.id, id)))[0]?.u;
+    ? (await db.expense.findUnique({ where: { id }, select: { userId: true } }))?.userId
+    : (await db.generalExpense.findUnique({ where: { id }, select: { userId: true } }))?.userId;
   if (!owner || !(await ap.managesUser(me(req), owner))) throw forbidden('This expense is not yours to review.', 'not_your_approval');
   res.json(k === 'trip' ? await run(req, ctx => expenseView(ctx, id, true)) : await run(req, ctx => generalView(ctx, id, true)));
 });

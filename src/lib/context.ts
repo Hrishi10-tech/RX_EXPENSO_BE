@@ -23,7 +23,7 @@ export interface Ctx {
 /** Run fn in one transaction; side effects (push, websocket) queued in ctx.after run only after commit. */
 export async function withTx<T>(actor: Actor, fn: (ctx: Ctx) => Promise<T>, now: Date = new Date()): Promise<T> {
   const after: Ctx['after'] = [];
-  const result = await db.transaction(async tx => fn({ tx, actor, now, after }));
+  const result = await db.$transaction(async tx => fn({ tx, actor, now, after }));
   for (const f of after) {
     try { await f(); } catch (e) { log.error({ err: e }, 'after-commit hook failed'); }
   }

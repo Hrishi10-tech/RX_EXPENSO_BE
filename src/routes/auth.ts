@@ -1,7 +1,6 @@
 import { Router } from 'express';
-import { and, asc, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { db, schema } from '../db/client.js';
+import { db, Prisma } from '../db/client.js';
 import { me, requireAuth } from '../lib/auth.js';
 import { parse } from '../lib/http.js';
 import * as auth from '../modules/auth/service.js';
@@ -36,16 +35,16 @@ authRouter.post('/auth/logout', async (req, res) => {
 });
 
 authRouter.get('/me', requireAuth, async (req, res) => {
-  const u = (await db.select().from(schema.users).where(eq(schema.users.id, me(req).id)))[0];
-  res.json(await auth.profile(u));
+  const u = await db.user.findUnique({ where: { id: me(req).id } });
+  res.json(await auth.profile(u!));
 });
 
 authRouter.patch('/me/settings', requireAuth, async (req, res) => {
   const b = parse(z.object({ dailyDigest: z.boolean().optional(), theme: z.enum(['light', 'dark', 'system']).optional(), notificationPrefs: z.record(z.string(), z.boolean()).optional() }), req.body);
   const uid = me(req).id;
-  const cur = (await db.select().from(schema.userSettings).where(eq(schema.userSettings.userId, uid)))[0];
-  const next = { dailyDigest: b.dailyDigest ?? cur?.dailyDigest ?? false, theme: b.theme ?? cur?.theme ?? 'system', notificationPrefs: { ...((cur?.notificationPrefs as object) ?? {}), ...(b.notificationPrefs ?? {}) }, updatedAt: new Date() };
-  await db.insert(schema.userSettings).values({ userId: uid, ...next }).onConflictDoUpdate({ target: schema.userSettings.userId, set: next });
+  const cur = await db.userSettings.findUnique({ where: { userId: uid } });
+  const next = { dailyDigest: b.dailyDigest ?? cur?.dailyDigest ?? false, theme: b.theme ?? cur?.theme ?? 'system', notificationPrefs: { ...((cur?.notificationPrefs as object) ?? {}), ...(b.notificationPrefs ?? {}) } as Prisma.InputJsonObject, updatedAt: new Date() };
+  await db.userSettings.upsert({ where: { userId: uid }, create: { userId: uid, ...next }, update: next });
   res.json(next);
 });
 
@@ -59,15 +58,17 @@ authRouter.post('/me/password', requireAuth, async (req, res) => {
 authRouter.get('/me/colleagues', requireAuth, async (req, res) => {
   const u = me(req);
   const q = String(req.query.q ?? '').trim().toLowerCase();
-  const rows = await db.select({ id: schema.users.id, name: schema.users.name, code: schema.users.employeeCode, first: schema.users.firstMobileLoginAt, designation: schema.users.designation })
-    .from(schema.users).where(and(eq(schema.users.departmentId, u.departmentId!), eq(schema.users.active, true))).orderBy(asc(schema.users.name));
+  const rows = await db.user.findMany({
+    where: { departmentId: u.departmentId!, active: true }, select: { id: true, name: true, employeeCode: true, designation: true }, orderBy: { name: 'asc' },
+  });
   res.json(rows.filter(r => r.id !== u.id && (!q || r.name.toLowerCase().includes(q)))
-    .map(r => ({ userId: r.id, name: r.name, employeeCode: r.code, designation: r.designation, signedIn: true, selectable: true })));
+    .map(r => ({ userId: r.id, name: r.name, employeeCode: r.employeeCode, designation: r.designation, signedIn: true, selectable: true })));
 });
 
 authRouter.post('/me/device-tokens', requireAuth, async (req, res) => {
   const b = parse(z.object({ platform: z.enum(['android', 'ios', 'web']), token: z.string().min(10) }), req.body);
-  await db.insert(schema.deviceTokens).values({ userId: me(req).id, platform: b.platform, token: b.token })
-    .onConflictDoUpdate({ target: schema.deviceTokens.token, set: { userId: me(req).id, platform: b.platform, updatedAt: new Date() } });
+  await db.deviceToken.upsert({
+    where: { token: b.token }, create: { userId: me(req).id, platform: b.platform, token: b.token }, update: { userId: me(req).id, platform: b.platform, updatedAt: new Date() },
+  });
   res.status(204).end();
 });

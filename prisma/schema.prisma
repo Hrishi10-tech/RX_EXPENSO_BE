@@ -1,0 +1,848 @@
+generator client {
+  provider        = "prisma-client"
+  output          = "../src/generated/prisma"
+  previewFeatures = ["partialIndexes"]
+  moduleFormat    = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Attachment {
+  id              String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  clientId        String?         @map("client_id")
+  kind            AttachmentKind
+  tripId          String          @map("trip_id") @db.Uuid
+  expenseId       String?         @map("expense_id") @db.Uuid
+  memberUserId    String?         @map("member_user_id") @db.Uuid
+  messageId       String?         @map("message_id") @db.Uuid
+  docType         DocType?        @map("doc_type")
+  docScope        DocScope?       @map("doc_scope")
+  visibleToMember Boolean         @default(true) @map("visible_to_member")
+  storageKey      String?         @map("storage_key")
+  originalName    String          @map("original_name")
+  mime            String
+  sizeBytes       Int             @default(0) @map("size_bytes")
+  width           Int?
+  height          Int?
+  sha256          String?
+  capturedAt      DateTime?       @map("captured_at") @db.Timestamptz(6)
+  status          UploadStatus    @default(pending)
+  uploadedBy      String          @map("uploaded_by") @db.Uuid
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  uploadedAt      DateTime?       @map("uploaded_at") @db.Timestamptz(6)
+  deletedAt       DateTime?       @map("deleted_at") @db.Timestamptz(6)
+  deletedBy       String?         @map("deleted_by") @db.Uuid
+  note            String?
+  deletedByUser   User?           @relation("attachments_deleted_byTousers", fields: [deletedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "attachments_deleted_by_users_id_fk")
+  expense         Expense?        @relation(fields: [expenseId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "attachments_expense_id_expenses_id_fk")
+  memberUser      User?           @relation("attachments_member_user_idTousers", fields: [memberUserId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "attachments_member_user_id_users_id_fk")
+  message         ExpenseMessage? @relation(fields: [messageId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "attachments_message_id_expense_messages_id_fk")
+  trip            Trip            @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "attachments_trip_id_trips_id_fk")
+  uploadedByUser  User            @relation("attachments_uploaded_byTousers", fields: [uploadedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "attachments_uploaded_by_users_id_fk")
+  payments        Payment[]
+
+  @@unique([uploadedBy, clientId], map: "attachments_client_uq")
+  @@index([expenseId], map: "attachments_expense_idx")
+  @@index([tripId], map: "attachments_trip_idx")
+  @@map("attachments")
+}
+
+model AuditLog {
+  id           BigInt   @id @default(autoincrement())
+  at           DateTime @default(now()) @db.Timestamptz(6)
+  actorId      String?  @map("actor_id") @db.Uuid
+  actorLabel   String   @map("actor_label")
+  action       String
+  entity       String
+  entityId     String?  @map("entity_id") @db.Uuid
+  tripId       String?  @map("trip_id") @db.Uuid
+  memberUserId String?  @map("member_user_id") @db.Uuid
+  before       Json?
+  after        Json?
+  meta         Json     @default("{}")
+  actor        User?    @relation("audit_log_actor_idTousers", fields: [actorId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "audit_log_actor_id_users_id_fk")
+  memberUser   User?    @relation("audit_log_member_user_idTousers", fields: [memberUserId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "audit_log_member_user_id_users_id_fk")
+  trip         Trip?    @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "audit_log_trip_id_trips_id_fk")
+
+  @@index([action], map: "audit_action_idx")
+  @@index([actorId, at], map: "audit_actor_idx")
+  @@index([tripId, at], map: "audit_trip_idx")
+  @@map("audit_log")
+}
+
+model BudgetChange {
+  id            String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tripId        String     @map("trip_id") @db.Uuid
+  budgetId      String     @map("budget_id") @db.Uuid
+  type          BudgetType
+  memberUserId  String?    @map("member_user_id") @db.Uuid
+  oldPaise      BigInt?    @map("old_paise")
+  newPaise      BigInt?    @map("new_paise")
+  note          String?
+  changedBy     String     @map("changed_by") @db.Uuid
+  changedAt     DateTime   @default(now()) @map("changed_at") @db.Timestamptz(6)
+  budget        Budget     @relation(fields: [budgetId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "budget_changes_budget_id_budgets_id_fk")
+  changedByUser User       @relation("budget_changes_changed_byTousers", fields: [changedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "budget_changes_changed_by_users_id_fk")
+  memberUser    User?      @relation("budget_changes_member_user_idTousers", fields: [memberUserId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "budget_changes_member_user_id_users_id_fk")
+  trip          Trip       @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "budget_changes_trip_id_trips_id_fk")
+
+  @@index([tripId], map: "budget_changes_trip_idx")
+  @@map("budget_changes")
+}
+
+model Budget {
+  id            String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tripId        String         @map("trip_id") @db.Uuid
+  type          BudgetType
+  memberUserId  String?        @map("member_user_id") @db.Uuid
+  amountPaise   BigInt         @map("amount_paise")
+  alertLevel    Int            @default(0) @map("alert_level")
+  setBy         String         @map("set_by") @db.Uuid
+  setAt         DateTime       @default(now()) @map("set_at") @db.Timestamptz(6)
+  updatedAt     DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  removedAt     DateTime?      @map("removed_at") @db.Timestamptz(6)
+  removedBy     String?        @map("removed_by") @db.Uuid
+  budgetChanges BudgetChange[]
+  memberUser    User?          @relation("budgets_member_user_idTousers", fields: [memberUserId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "budgets_member_user_id_users_id_fk")
+  removedByUser User?          @relation("budgets_removed_byTousers", fields: [removedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "budgets_removed_by_users_id_fk")
+  setByUser     User           @relation("budgets_set_byTousers", fields: [setBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "budgets_set_by_users_id_fk")
+  trip          Trip           @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "budgets_trip_id_trips_id_fk")
+
+  @@unique([tripId, memberUserId], map: "budgets_individual_uq", where: raw("((type = 'individual'::budget_type) AND (removed_at IS NULL))"))
+  @@index([tripId], map: "budgets_trip_idx")
+  // budgets_pool_uq (one active pool budget per trip) lives in the database only: declared here it would make
+  // Prisma read trip -> budgets as one-to-one. See prisma/migrations/0_init.
+  @@map("budgets")
+}
+
+/// This model contains an expression index which requires additional setup for migrations. Visit https://pris.ly/d/expression-indexes for more info.
+model Department {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name       String
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  archivedAt DateTime? @map("archived_at") @db.Timestamptz(6)
+  trips      Trip[]
+  users      User[]
+
+  @@map("departments")
+}
+
+model DeviceToken {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  platform  String
+  token     String   @unique(map: "device_tokens_token_uq")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  user      User     @relation(fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "device_tokens_user_id_users_id_fk")
+
+  @@map("device_tokens")
+}
+
+model ExpenseMessage {
+  id          String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  expenseId   String       @map("expense_id") @db.Uuid
+  tripId      String       @map("trip_id") @db.Uuid
+  authorId    String       @map("author_id") @db.Uuid
+  side        String
+  kind        MessageKind
+  body        String
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  clientId    String?      @map("client_id")
+  attachments Attachment[]
+  author      User         @relation(fields: [authorId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "expense_messages_author_id_users_id_fk")
+  expense     Expense      @relation(fields: [expenseId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "expense_messages_expense_id_expenses_id_fk")
+  trip        Trip         @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "expense_messages_trip_id_trips_id_fk")
+
+  @@unique([authorId, clientId], map: "expense_messages_client_uq")
+  @@index([expenseId], map: "expense_messages_expense_idx")
+  @@map("expense_messages")
+}
+
+model Expense {
+  id                String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  clientId          String?          @map("client_id")
+  tripId            String           @map("trip_id") @db.Uuid
+  locationId        String           @map("location_id") @db.Uuid
+  userId            String           @map("user_id") @db.Uuid
+  spentAt           DateTime         @map("spent_at") @db.Timestamptz(6)
+  category          ExpenseCategory
+  description       String
+  amountPaise       BigInt           @map("amount_paise")
+  paymentMode       PaymentMode      @map("payment_mode")
+  paidBy            PaidBy           @map("paid_by")
+  budgetSource      BudgetSource?    @map("budget_source")
+  needsBudgetChoice Boolean          @default(false) @map("needs_budget_choice")
+  remarks           String?
+  verification      Verification     @default(pending)
+  approvedPaise     BigInt?          @map("approved_paise")
+  approvalReason    String?          @map("approval_reason")
+  financeRemark     String?          @map("finance_remark")
+  verifiedBy        String?          @map("verified_by") @db.Uuid
+  verifiedAt        DateTime?        @map("verified_at") @db.Timestamptz(6)
+  flags             String[]         @default([])
+  deviceTime        DateTime?        @map("device_time") @db.Timestamptz(6)
+  receivedAt        DateTime         @default(now()) @map("received_at") @db.Timestamptz(6)
+  version           Int              @default(1)
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  deletedAt         DateTime?        @map("deleted_at") @db.Timestamptz(6)
+  mgrStatus         MgrStatus        @default(approved) @map("mgr_status")
+  mgrBy             String?          @map("mgr_by") @db.Uuid
+  mgrAt             DateTime?        @map("mgr_at") @db.Timestamptz(6)
+  mgrRemark         String?          @map("mgr_remark")
+  attachments       Attachment[]
+  expenseMessages   ExpenseMessage[]
+  location          Location         @relation(fields: [locationId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "expenses_location_id_locations_id_fk")
+  trip              Trip             @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "expenses_trip_id_trips_id_fk")
+  user              User             @relation("expenses_user_idTousers", fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "expenses_user_id_users_id_fk")
+  verifiedByUser    User?            @relation("expenses_verified_byTousers", fields: [verifiedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "expenses_verified_by_users_id_fk")
+
+  @@unique([userId, clientId], map: "expenses_client_uq")
+  @@index([locationId], map: "expenses_location_idx")
+  @@index([tripId], map: "expenses_trip_idx")
+  @@index([userId], map: "expenses_user_idx")
+  @@map("expenses")
+}
+
+model Export {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tripId          String       @map("trip_id") @db.Uuid
+  requestedBy     String       @map("requested_by") @db.Uuid
+  requestedVia    String       @default("web") @map("requested_via")
+  scope           ExportScope
+  memberUserId    String?      @map("member_user_id") @db.Uuid
+  formats         String[]
+  locationId      String?      @map("location_id") @db.Uuid
+  dateFrom        DateTime?    @map("date_from") @db.Date
+  dateTo          DateTime?    @map("date_to") @db.Date
+  provisional     Boolean      @default(false)
+  status          ExportStatus @default(queued)
+  baseName        String?      @map("base_name")
+  files           Json         @default("[]")
+  missingReceipts Int          @default(0) @map("missing_receipts")
+  error           String?
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  startedAt       DateTime?    @map("started_at") @db.Timestamptz(6)
+  finishedAt      DateTime?    @map("finished_at") @db.Timestamptz(6)
+  clientId        String?      @map("client_id")
+  location        Location?    @relation(fields: [locationId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "exports_location_id_locations_id_fk")
+  memberUser      User?        @relation("exports_member_user_idTousers", fields: [memberUserId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "exports_member_user_id_users_id_fk")
+  requestedByUser User         @relation("exports_requested_byTousers", fields: [requestedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "exports_requested_by_users_id_fk")
+  trip            Trip         @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "exports_trip_id_trips_id_fk")
+
+  @@unique([requestedBy, clientId], map: "exports_client_uq")
+  @@index([status, createdAt], map: "exports_queue_idx", where: raw("(status = ANY (ARRAY['queued'::export_status, 'building'::export_status]))"))
+  @@index([tripId], map: "exports_trip_idx")
+  @@map("exports")
+}
+
+model GeneralExpenseFile {
+  id               String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  clientId         String?                @map("client_id")
+  generalExpenseId String                 @map("general_expense_id") @db.Uuid
+  messageId        String?                @map("message_id") @db.Uuid
+  storageKey       String?                @map("storage_key")
+  originalName     String                 @map("original_name")
+  mime             String
+  sizeBytes        Int                    @default(0) @map("size_bytes")
+  width            Int?
+  height           Int?
+  sha256           String?
+  capturedAt       DateTime?              @map("captured_at") @db.Timestamptz(6)
+  status           UploadStatus           @default(pending)
+  uploadedBy       String                 @map("uploaded_by") @db.Uuid
+  createdAt        DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  uploadedAt       DateTime?              @map("uploaded_at") @db.Timestamptz(6)
+  deletedAt        DateTime?              @map("deleted_at") @db.Timestamptz(6)
+  generalExpense   GeneralExpense         @relation(fields: [generalExpenseId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "general_expense_files_general_expense_id_general_expenses_id_fk")
+  message          GeneralExpenseMessage? @relation(fields: [messageId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "general_expense_files_message_id_general_expense_messages_id_fk")
+  uploadedByUser   User                   @relation(fields: [uploadedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "general_expense_files_uploaded_by_users_id_fk")
+
+  @@unique([uploadedBy, clientId], map: "general_expense_files_client_uq")
+  @@index([generalExpenseId], map: "general_expense_files_expense_idx")
+  @@map("general_expense_files")
+}
+
+model GeneralExpenseMessage {
+  id                  String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  clientId            String?              @map("client_id")
+  generalExpenseId    String               @map("general_expense_id") @db.Uuid
+  authorId            String               @map("author_id") @db.Uuid
+  side                String
+  kind                MessageKind
+  body                String
+  createdAt           DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  generalExpenseFiles GeneralExpenseFile[]
+  author              User                 @relation(fields: [authorId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "general_expense_messages_author_id_users_id_fk")
+  generalExpense      GeneralExpense       @relation(fields: [generalExpenseId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "general_expense_messages_general_expense_id_general_expenses_id")
+
+  @@unique([authorId, clientId], map: "general_expense_messages_client_uq")
+  @@index([generalExpenseId], map: "general_expense_messages_expense_idx")
+  @@map("general_expense_messages")
+}
+
+model GeneralExpense {
+  id                     String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ref                    String                  @unique(map: "general_expenses_ref_uq")
+  clientId               String?                 @map("client_id")
+  userId                 String                  @map("user_id") @db.Uuid
+  spentAt                DateTime                @map("spent_at") @db.Timestamptz(6)
+  category               GeneralCategory
+  description            String
+  amountPaise            BigInt                  @map("amount_paise")
+  paymentMode            PaymentMode             @map("payment_mode")
+  remarks                String?
+  status                 GeneralStatus           @default(submitted)
+  approvedPaise          BigInt?                 @map("approved_paise")
+  approvalReason         String?                 @map("approval_reason")
+  financeRemark          String?                 @map("finance_remark")
+  verifiedBy             String?                 @map("verified_by") @db.Uuid
+  verifiedAt             DateTime?               @map("verified_at") @db.Timestamptz(6)
+  paidPaise              BigInt?                 @map("paid_paise")
+  paidOn                 DateTime?               @map("paid_on") @db.Date
+  payMode                ReimbursementMode?      @map("pay_mode")
+  payReference           String?                 @map("pay_reference")
+  payNote                String?                 @map("pay_note")
+  paidBy                 String?                 @map("paid_by") @db.Uuid
+  paidAt                 DateTime?               @map("paid_at") @db.Timestamptz(6)
+  deviceTime             DateTime?               @map("device_time") @db.Timestamptz(6)
+  version                Int                     @default(1)
+  createdAt              DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime                @default(now()) @map("updated_at") @db.Timestamptz(6)
+  deletedAt              DateTime?               @map("deleted_at") @db.Timestamptz(6)
+  mgrStatus              MgrStatus               @default(approved) @map("mgr_status")
+  mgrBy                  String?                 @map("mgr_by") @db.Uuid
+  mgrAt                  DateTime?               @map("mgr_at") @db.Timestamptz(6)
+  mgrRemark              String?                 @map("mgr_remark")
+  generalExpenseFiles    GeneralExpenseFile[]
+  generalExpenseMessages GeneralExpenseMessage[]
+  paidByUser             User?                   @relation("general_expenses_paid_byTousers", fields: [paidBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "general_expenses_paid_by_users_id_fk")
+  user                   User                    @relation("general_expenses_user_idTousers", fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "general_expenses_user_id_users_id_fk")
+  verifiedByUser         User?                   @relation("general_expenses_verified_byTousers", fields: [verifiedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "general_expenses_verified_by_users_id_fk")
+
+  @@unique([userId, clientId], map: "general_expenses_client_uq")
+  @@index([status])
+  @@index([userId, spentAt], map: "general_expenses_user_idx")
+  @@map("general_expenses")
+}
+
+model GeneralRefCounter {
+  year Int @id
+  last Int @default(0)
+
+  @@map("general_ref_counters")
+}
+
+model Location {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tripId        String    @map("trip_id") @db.Uuid
+  clientId      String?   @map("client_id")
+  city          String
+  venue         String?
+  address       String?
+  lat           Float?
+  lng           Float?
+  arrivalDate   DateTime  @map("arrival_date") @db.Date
+  departureDate DateTime  @map("departure_date") @db.Date
+  notes         String?
+  isPrimary     Boolean   @default(false) @map("is_primary")
+  addedBy       String    @map("added_by") @db.Uuid
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(6)
+  expenses      Expense[]
+  exports       Export[]
+  addedByUser   User      @relation(fields: [addedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "locations_added_by_users_id_fk")
+  trip          Trip      @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "locations_trip_id_trips_id_fk")
+
+  @@unique([tripId, clientId], map: "locations_client_uq")
+  @@index([tripId], map: "locations_trip_idx")
+  @@map("locations")
+}
+
+model Notification {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  type      String
+  title     String
+  body      String
+  tripId    String?   @map("trip_id") @db.Uuid
+  data      Json      @default("{}")
+  sensitive Boolean   @default(false)
+  channel   String    @default("app")
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  readAt    DateTime? @map("read_at") @db.Timestamptz(6)
+  pushedAt  DateTime? @map("pushed_at") @db.Timestamptz(6)
+  trip      Trip?     @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "notifications_trip_id_trips_id_fk")
+  user      User      @relation(fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "notifications_user_id_users_id_fk")
+
+  @@index([userId, createdAt], map: "notifications_user_idx")
+  @@map("notifications")
+}
+
+model OtpCode {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  codeHash  String    @map("code_hash")
+  attempts  Int       @default(0)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(6)
+  user      User      @relation(fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "otp_codes_user_id_users_id_fk")
+
+  @@index([userId], map: "otp_codes_user_idx")
+  @@map("otp_codes")
+}
+
+model Payment {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tripId            String            @map("trip_id") @db.Uuid
+  memberUserId      String            @map("member_user_id") @db.Uuid
+  amountPaise       BigInt            @map("amount_paise")
+  paidOn            DateTime          @map("paid_on") @db.Date
+  mode              ReimbursementMode
+  reference         String?
+  proofAttachmentId String?           @map("proof_attachment_id") @db.Uuid
+  note              String?
+  recordedBy        String            @map("recorded_by") @db.Uuid
+  recordedAt        DateTime          @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  memberUser        User              @relation("payments_member_user_idTousers", fields: [memberUserId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "payments_member_user_id_users_id_fk")
+  proofAttachment   Attachment?       @relation(fields: [proofAttachmentId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "payments_proof_attachment_id_attachments_id_fk")
+  recordedByUser    User              @relation("payments_recorded_byTousers", fields: [recordedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "payments_recorded_by_users_id_fk")
+  trip              Trip              @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "payments_trip_id_trips_id_fk")
+
+  @@index([tripId, memberUserId], map: "payments_claim_idx")
+  @@map("payments")
+}
+
+model RefCounter {
+  year Int @id
+  last Int @default(0)
+
+  @@map("ref_counters")
+}
+
+model RefreshToken {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String    @map("user_id") @db.Uuid
+  tokenHash   String    @unique(map: "refresh_tokens_hash_uq") @map("token_hash")
+  client      String
+  deviceLabel String?   @map("device_label")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  lastUsedAt  DateTime  @default(now()) @map("last_used_at") @db.Timestamptz(6)
+  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt   DateTime? @map("revoked_at") @db.Timestamptz(6)
+  user        User      @relation(fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "refresh_tokens_user_id_users_id_fk")
+
+  @@index([userId], map: "refresh_tokens_user_idx")
+  @@map("refresh_tokens")
+}
+
+model TripMember {
+  id                  String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tripId              String       @map("trip_id") @db.Uuid
+  userId              String       @map("user_id") @db.Uuid
+  role                MemberRole   @default(member)
+  joinStatus          JoinStatus   @default(invited) @map("join_status")
+  invitedBy           String?      @map("invited_by") @db.Uuid
+  invitedAt           DateTime     @default(now()) @map("invited_at") @db.Timestamptz(6)
+  respondedAt         DateTime?    @map("responded_at") @db.Timestamptz(6)
+  inviteRemindedAt    DateTime?    @map("invite_reminded_at") @db.Timestamptz(6)
+  actualStart         DateTime?    @map("actual_start") @db.Timestamptz(6)
+  startMethod         StartMethod? @map("start_method")
+  startDeviceTime     DateTime?    @map("start_device_time") @db.Timestamptz(6)
+  startReceivedAt     DateTime?    @map("start_received_at") @db.Timestamptz(6)
+  startBackdated      Boolean      @default(false) @map("start_backdated")
+  actualEnd           DateTime?    @map("actual_end") @db.Timestamptz(6)
+  endMethod           EndMethod?   @map("end_method")
+  endReason           String?      @map("end_reason")
+  endedBy             String?      @map("ended_by") @db.Uuid
+  endDeviceTime       DateTime?    @map("end_device_time") @db.Timestamptz(6)
+  endReceivedAt       DateTime?    @map("end_received_at") @db.Timestamptz(6)
+  extensionPromptedAt DateTime?    @map("extension_prompted_at") @db.Timestamptz(6)
+  lastReminderAt      DateTime?    @map("last_reminder_at") @db.Timestamptz(6)
+  claimStatus         ClaimStatus  @default(open) @map("claim_status")
+  claimStatusAt       DateTime     @default(now()) @map("claim_status_at") @db.Timestamptz(6)
+  reopenedAt          DateTime?    @map("reopened_at") @db.Timestamptz(6)
+  reopenReason        String?      @map("reopen_reason")
+  reopenedBy          String?      @map("reopened_by") @db.Uuid
+  leftAt              DateTime?    @map("left_at") @db.Timestamptz(6)
+  createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  endedByUser         User?        @relation("trip_members_ended_byTousers", fields: [endedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "trip_members_ended_by_users_id_fk")
+  invitedByUser       User?        @relation("trip_members_invited_byTousers", fields: [invitedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "trip_members_invited_by_users_id_fk")
+  reopenedByUser      User?        @relation("trip_members_reopened_byTousers", fields: [reopenedBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "trip_members_reopened_by_users_id_fk")
+  trip                Trip         @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "trip_members_trip_id_trips_id_fk")
+  user                User         @relation("trip_members_user_idTousers", fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "trip_members_user_id_users_id_fk")
+
+  @@unique([tripId, userId], map: "trip_members_uq")
+  @@index([userId], map: "trip_members_user_idx")
+  @@map("trip_members")
+}
+
+model Trip {
+  id                String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ref               String           @unique(map: "trips_ref_uq")
+  clientId          String?          @map("client_id")
+  name              String
+  type              TripType
+  purpose           TripPurpose
+  clientEvent       String?          @map("client_event")
+  departmentId      String           @map("department_id") @db.Uuid
+  ownerId           String           @map("owner_id") @db.Uuid
+  scheduledStart    DateTime         @map("scheduled_start") @db.Timestamptz(6)
+  tentativeEnd      DateTime         @map("tentative_end") @db.Timestamptz(6)
+  primaryCity       String           @map("primary_city")
+  notes             String?
+  status            TripStatus       @default(scheduled)
+  enteredAfterStart Boolean          @default(false) @map("entered_after_start")
+  createdOffline    Boolean          @default(false) @map("created_offline")
+  copiedFrom        String?          @map("copied_from") @db.Uuid
+  firstStartAt      DateTime?        @map("first_start_at") @db.Timestamptz(6)
+  extendedAt        DateTime?        @map("extended_at") @db.Timestamptz(6)
+  closedAt          DateTime?        @map("closed_at") @db.Timestamptz(6)
+  cancelledAt       DateTime?        @map("cancelled_at") @db.Timestamptz(6)
+  cancelledBy       String?          @map("cancelled_by") @db.Uuid
+  cancelReason      String?          @map("cancel_reason")
+  version           Int              @default(1)
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  attachments       Attachment[]
+  auditLog          AuditLog[]
+  budgetChanges     BudgetChange[]
+  budgets           Budget[]
+  expenseMessages   ExpenseMessage[]
+  expenses          Expense[]
+  exports           Export[]
+  locations         Location[]
+  notifications     Notification[]
+  payments          Payment[]
+  tripMembers       TripMember[]
+  cancelledByUser   User?            @relation("trips_cancelled_byTousers", fields: [cancelledBy], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "trips_cancelled_by_users_id_fk")
+  department        Department       @relation(fields: [departmentId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "trips_department_id_departments_id_fk")
+  owner             User             @relation("trips_owner_idTousers", fields: [ownerId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "trips_owner_id_users_id_fk")
+
+  @@unique([ownerId, clientId], map: "trips_client_uq")
+  @@index([departmentId], map: "trips_department_idx")
+  @@index([scheduledStart], map: "trips_start_idx")
+  @@index([status])
+  @@map("trips")
+}
+
+model UserSettings {
+  userId            String    @id @map("user_id") @db.Uuid
+  dailyDigest       Boolean   @default(false) @map("daily_digest")
+  theme             String    @default("system")
+  notificationPrefs Json      @default("{}") @map("notification_prefs")
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  lastDigestOn      DateTime? @map("last_digest_on") @db.Date
+  user              User      @relation(fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "user_settings_user_id_users_id_fk")
+
+  @@map("user_settings")
+}
+
+/// This model contains an expression index which requires additional setup for migrations. Visit https://pris.ly/d/expression-indexes for more info.
+model User {
+  id                              String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  employeeCode                    String                  @unique(map: "users_code_uq") @map("employee_code")
+  name                            String
+  email                           String
+  phone                           String?
+  departmentId                    String                  @map("department_id") @db.Uuid
+  isFinance                       Boolean                 @default(false) @map("is_finance")
+  isAdmin                         Boolean                 @default(false) @map("is_admin")
+  passwordHash                    String?                 @map("password_hash")
+  active                          Boolean                 @default(true)
+  deactivatedAt                   DateTime?               @map("deactivated_at") @db.Timestamptz(6)
+  failedLogins                    Int                     @default(0) @map("failed_logins")
+  lockedUntil                     DateTime?               @map("locked_until") @db.Timestamptz(6)
+  firstMobileLoginAt              DateTime?               @map("first_mobile_login_at") @db.Timestamptz(6)
+  lastSeenAt                      DateTime?               @map("last_seen_at") @db.Timestamptz(6)
+  createdAt                       DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                       DateTime                @default(now()) @map("updated_at") @db.Timestamptz(6)
+  designation                     String?
+  tier                            UserTier                @default(staff)
+  managerId                       String?                 @map("manager_id") @db.Uuid
+  attachmentsAsDeletedByUser      Attachment[]            @relation("attachments_deleted_byTousers")
+  attachmentsAsMemberUser         Attachment[]            @relation("attachments_member_user_idTousers")
+  attachmentsAsUploadedByUser     Attachment[]            @relation("attachments_uploaded_byTousers")
+  auditLogAsActor                 AuditLog[]              @relation("audit_log_actor_idTousers")
+  auditLogAsMemberUser            AuditLog[]              @relation("audit_log_member_user_idTousers")
+  budgetChangesAsChangedByUser    BudgetChange[]          @relation("budget_changes_changed_byTousers")
+  budgetChangesAsMemberUser       BudgetChange[]          @relation("budget_changes_member_user_idTousers")
+  budgetsAsMemberUser             Budget[]                @relation("budgets_member_user_idTousers")
+  budgetsAsRemovedByUser          Budget[]                @relation("budgets_removed_byTousers")
+  budgetsAsSetByUser              Budget[]                @relation("budgets_set_byTousers")
+  deviceTokens                    DeviceToken[]
+  expenseMessages                 ExpenseMessage[]
+  expensesAsUser                  Expense[]               @relation("expenses_user_idTousers")
+  expensesAsVerifiedByUser        Expense[]               @relation("expenses_verified_byTousers")
+  exportsAsMemberUser             Export[]                @relation("exports_member_user_idTousers")
+  exportsAsRequestedByUser        Export[]                @relation("exports_requested_byTousers")
+  generalExpenseFiles             GeneralExpenseFile[]
+  generalExpenseMessages          GeneralExpenseMessage[]
+  generalExpensesAsPaidByUser     GeneralExpense[]        @relation("general_expenses_paid_byTousers")
+  generalExpensesAsUser           GeneralExpense[]        @relation("general_expenses_user_idTousers")
+  generalExpensesAsVerifiedByUser GeneralExpense[]        @relation("general_expenses_verified_byTousers")
+  locations                       Location[]
+  notifications                   Notification[]
+  otpCodes                        OtpCode[]
+  paymentsAsMemberUser            Payment[]               @relation("payments_member_user_idTousers")
+  paymentsAsRecordedByUser        Payment[]               @relation("payments_recorded_byTousers")
+  refreshTokens                   RefreshToken[]
+  tripMembersAsEndedByUser        TripMember[]            @relation("trip_members_ended_byTousers")
+  tripMembersAsInvitedByUser      TripMember[]            @relation("trip_members_invited_byTousers")
+  tripMembersAsReopenedByUser     TripMember[]            @relation("trip_members_reopened_byTousers")
+  tripMembersAsUser               TripMember[]            @relation("trip_members_user_idTousers")
+  tripsAsCancelledByUser          Trip[]                  @relation("trips_cancelled_byTousers")
+  tripsAsOwner                    Trip[]                  @relation("trips_owner_idTousers")
+  userSettings                    UserSettings?
+  department                      Department              @relation(fields: [departmentId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "users_department_id_departments_id_fk")
+  manager                         User?                   @relation("usersTousers", fields: [managerId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "users_manager_id_users_id_fk")
+  reports                         User[]                  @relation("usersTousers")
+
+  @@index([departmentId], map: "users_department_idx")
+  @@index([managerId], map: "users_manager_idx")
+  @@map("users")
+}
+
+enum AttachmentKind {
+  receipt
+  document
+
+  @@map("attachment_kind")
+}
+
+enum BudgetSource {
+  pool
+  individual
+  unbudgeted
+
+  @@map("budget_source")
+}
+
+enum BudgetType {
+  pool
+  individual
+
+  @@map("budget_type")
+}
+
+enum ClaimStatus {
+  open
+  ready
+  verified
+  part_paid
+  reimbursed
+
+  @@map("claim_status")
+}
+
+enum DocScope {
+  trip
+  claim
+  expense
+
+  @@map("doc_scope")
+}
+
+enum DocType {
+  payment_proof
+  invoice
+  approval_note
+  bank_statement
+  other
+
+  @@map("doc_type")
+}
+
+enum EndMethod {
+  member
+  finance
+
+  @@map("end_method")
+}
+
+enum ExpenseCategory {
+  airfare
+  train
+  cab
+  fuel_toll
+  accommodation
+  meals
+  client_entertainment
+  event_fee
+  printing
+  courier
+  internet_phone
+  visa_passport
+  other
+
+  @@map("expense_category")
+}
+
+enum ExportScope {
+  trip
+  member
+  each
+  trip_and_each
+
+  @@map("export_scope")
+}
+
+enum ExportStatus {
+  queued
+  building
+  ready
+  failed
+
+  @@map("export_status")
+}
+
+enum GeneralCategory {
+  office_commute
+  local_travel
+  working_meal
+  stationery
+  internet_phone
+  parking_toll
+  team_event
+  courier
+  other
+
+  @@map("general_category")
+}
+
+enum GeneralStatus {
+  submitted
+  query
+  verified
+  rejected
+  reimbursed
+
+  @@map("general_status")
+}
+
+enum JoinStatus {
+  invited
+  accepted
+  declined
+  withdrawn
+  expired
+
+  @@map("join_status")
+}
+
+enum MemberRole {
+  owner
+  member
+
+  @@map("member_role")
+}
+
+enum MessageKind {
+  query
+  reply
+  reject
+  note
+  dispute
+
+  @@map("message_kind")
+}
+
+enum MgrStatus {
+  awaiting
+  approved
+  query
+  rejected
+
+  @@map("mgr_status")
+}
+
+enum PaidBy {
+  self
+  company
+
+  @@map("paid_by")
+}
+
+enum PaymentMode {
+  upi
+  cash
+  card
+  company
+
+  @@map("payment_mode")
+}
+
+enum ReimbursementMode {
+  bank_transfer
+  upi
+  cash
+
+  @@map("reimbursement_mode")
+}
+
+enum StartMethod {
+  manual
+  automatic
+
+  @@map("start_method")
+}
+
+enum TripPurpose {
+  client_meeting
+  conference
+  training
+  audit
+  installation
+  other
+
+  @@map("trip_purpose")
+}
+
+enum TripStatus {
+  scheduled
+  active
+  extended
+  closed
+  cancelled
+
+  @@map("trip_status")
+}
+
+enum TripType {
+  same_day
+  multi_day
+
+  @@map("trip_type")
+}
+
+enum UploadStatus {
+  pending
+  uploaded
+
+  @@map("upload_status")
+}
+
+enum UserTier {
+  staff
+  manager
+  admin
+  super_admin
+
+  @@map("user_tier")
+}
+
+enum Verification {
+  pending
+  verified
+  query
+  rejected
+
+  @@map("verification")
+}

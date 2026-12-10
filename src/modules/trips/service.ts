@@ -2,8 +2,7 @@
  * Trip lifecycle (SRS §4): create, edit, cancel, invite, respond, start, end, resume, leave, hand over,
  * and the finance-side end and owner assignment. Every change is audited and notifies the right people.
  */
-import { and, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
-import { schema } from '../../db/client.js';
+import { dateOnly } from '../../db/client.js';
 import { audit } from '../../lib/audit.js';
 import type { Ctx } from '../../lib/context.js';
 import { badRequest, conflict, forbidden, notFound, unprocessable } from '../../lib/errors.js';
@@ -15,8 +14,6 @@ import {
   acceptedIds, claimTotals, firstName, getMember, getMembers, getTrip, isAccepted, isRunning, maybeCloseTrip,
   otherAccepted, recomputeClaim, tripIsLive, type Member, type Trip,
 } from '../domain.js';
-
-const { trips, tripMembers, locations, expenses, users } = schema;
 
 export const PURPOSES = ['client_meeting', 'conference', 'training', 'audit', 'installation', 'other'] as const;
 export const PURPOSE_LABEL: Record<string, string> = {
@@ -42,8 +39,8 @@ export async function createTrip(ctx: Ctx, input: TripInput) {
   const me = ctx.actor;
   if (!me.id || !me.departmentId) throw forbidden();
   if (input.clientId) {
-    const existing = await ctx.tx.select().from(trips).where(and(eq(trips.ownerId, me.id), eq(trips.clientId, input.clientId)));
-    if (existing[0]) return existing[0]; // offline retry: already created
+    const existing = await ctx.tx.trip.findUnique({ where: { ownerId_clientId: { ownerId: me.id, clientId: input.clientId } } });
+    if (existing) return existing; // offline retry: already created
   }
   const errors = validateTimes(input.scheduledStart, input.tentativeEnd, input.type, ctx.now, true);
   if (errors.length) throw badRequest('validation', 'Some fields need attention.', errors);
@@ -51,23 +48,23 @@ export async function createTrip(ctx: Ctx, input: TripInput) {
 
   const enteredAfterStart = input.scheduledStart.getTime() <= ctx.now.getTime();
   const ref = await nextTripRef(ctx);
-  const [trip] = await ctx.tx.insert(trips).values({
+  const trip = await ctx.tx.trip.create({ data: {
     ref, clientId: input.clientId ?? null, name: input.name.trim(), type, purpose: input.purpose,
     clientEvent: input.clientEvent?.trim() || null, departmentId: me.departmentId, ownerId: me.id,
     scheduledStart: input.scheduledStart, tentativeEnd: input.tentativeEnd, primaryCity: input.primaryCity.trim(),
     notes: input.notes?.trim() || null, status: enteredAfterStart ? 'active' : 'scheduled', enteredAfterStart,
     createdOffline: !!input.createdOffline, firstStartAt: enteredAfterStart ? input.scheduledStart : null,
     createdAt: ctx.now, updatedAt: ctx.now,
-  }).returning();
-  await ctx.tx.insert(tripMembers).values({
+  } });
+  await ctx.tx.tripMember.create({ data: {
     tripId: trip.id, userId: me.id, role: 'owner', joinStatus: 'accepted', invitedBy: me.id, invitedAt: ctx.now, respondedAt: ctx.now,
     // FR-TRIP-10: a trip entered after it began starts the owner at the scheduled start.
     ...(enteredAfterStart ? { actualStart: input.scheduledStart, startMethod: 'manual' as const, startReceivedAt: ctx.now } : {}),
-  });
-  await ctx.tx.insert(locations).values({
-    tripId: trip.id, city: trip.primaryCity, arrivalDate: istDate(trip.scheduledStart), departureDate: istDate(trip.tentativeEnd),
+  } });
+  await ctx.tx.location.create({ data: {
+    tripId: trip.id, city: trip.primaryCity, arrivalDate: dateOnly(istDate(trip.scheduledStart)), departureDate: dateOnly(istDate(trip.tentativeEnd)),
     isPrimary: true, addedBy: me.id, createdAt: ctx.now, updatedAt: ctx.now,
-  });
+  } });
   await audit(ctx, { action: 'trip.create', entity: 'trip', entityId: trip.id, tripId: trip.id, after: trip, meta: { enteredAfterStart } });
   if (enteredAfterStart) await audit(ctx, { action: 'member.start', entity: 'member', tripId: trip.id, memberUserId: me.id, meta: { method: 'manual', enteredAfterStart: true, at: input.scheduledStart } });
   if (input.inviteeIds?.length) await invite(ctx, trip.id, input.inviteeIds);
@@ -105,8 +102,7 @@ export async function updateTrip(ctx: Ctx, tripId: string, patch: TripPatch) {
   if (!(end.getTime() > start.getTime())) errs.push({ field: 'tentativeEnd', message: 'The end must be later than the start.' });
   if (endMoved && end.getTime() < ctx.now.getTime()) errs.push({ field: 'tentativeEnd', message: 'The end cannot move earlier than now.' });
   if (endMoved) {
-    const late = await ctx.tx.select({ city: locations.city, dep: locations.departureDate }).from(locations)
-      .where(and(eq(locations.tripId, tripId), isNull(locations.deletedAt), sql`${locations.departureDate} > ${istDate(end)}`));
+    const late = await ctx.tx.location.findMany({ where: { tripId, deletedAt: null, departureDate: { gt: dateOnly(istDate(end)) } }, select: { city: true } });
     if (late.length) errs.push({ field: 'tentativeEnd', message: `Ends before ${late.map(l => l.city).join(', ')} ${late.length > 1 ? 'end' : 'ends'}. Change those dates first.`, locations: late.map(l => l.city) });
   }
   let type = patch.type ?? trip.type;
@@ -122,7 +118,7 @@ export async function updateTrip(ctx: Ctx, tripId: string, patch: TripPatch) {
   };
   // Moving the end later than now returns an Extended trip to Active.
   if (trip.status === 'extended' && end.getTime() > ctx.now.getTime()) next.status = 'active';
-  const [updated] = await ctx.tx.update(trips).set({ ...next, updatedAt: ctx.now, version: sql`${trips.version} + 1` }).where(eq(trips.id, tripId)).returning();
+  const updated = await ctx.tx.trip.update({ where: { id: tripId }, data: { ...next, updatedAt: ctx.now, version: { increment: 1 } } });
   await audit(ctx, { action: 'trip.update', entity: 'trip', entityId: tripId, tripId, before: pick(trip, Object.keys(next)), after: pick(updated, Object.keys(next)) });
   if (startMoved || endMoved) {
     const who = ms.filter(m => m.userId !== ctx.actor.id && (m.joinStatus === 'accepted' || m.joinStatus === 'invited')).map(m => m.userId);
@@ -145,18 +141,18 @@ export async function cancelTrip(ctx: Ctx, tripId: string, reason?: string | nul
   if (trip.ownerId !== ctx.actor.id) throw forbidden('Only the trip owner can cancel the trip.', 'owner_only');
   if (!tripIsLive(trip)) throw conflict('trip_not_live', 'This trip is already closed or cancelled.');
   if (trip.status !== 'scheduled') {
-    const n = await ctx.tx.select({ c: sql<number>`count(*)` }).from(expenses).where(and(eq(expenses.tripId, tripId), isNull(expenses.deletedAt)));
-    if (Number(n[0].c) > 0) throw conflict('has_expenses', 'The trip has expenses, so it can no longer be cancelled. End it instead.');
+    const n = await ctx.tx.expense.count({ where: { tripId, deletedAt: null } });
+    if (n > 0) throw conflict('has_expenses', 'The trip has expenses, so it can no longer be cancelled. End it instead.');
   }
   const ms = await getMembers(ctx.tx, tripId);
-  await ctx.tx.update(trips).set({ status: 'cancelled', cancelledAt: ctx.now, cancelledBy: ctx.actor.id, cancelReason: reason ?? null, updatedAt: ctx.now, version: sql`${trips.version} + 1` }).where(eq(trips.id, tripId));
-  await ctx.tx.update(tripMembers).set({ joinStatus: 'withdrawn', updatedAt: ctx.now }).where(and(eq(tripMembers.tripId, tripId), eq(tripMembers.joinStatus, 'invited')));
+  await ctx.tx.trip.update({ where: { id: tripId }, data: { status: 'cancelled', cancelledAt: ctx.now, cancelledBy: ctx.actor.id, cancelReason: reason ?? null, updatedAt: ctx.now, version: { increment: 1 } } });
+  await ctx.tx.tripMember.updateMany({ where: { tripId, joinStatus: 'invited' }, data: { joinStatus: 'withdrawn', updatedAt: ctx.now } });
   // Anyone running stops now; claims holding pre-trip bookings go to finance.
   for (const m of ms.filter(isAccepted)) {
     if (m.actualStart && !m.actualEnd) {
-      await ctx.tx.update(tripMembers).set({ actualEnd: ctx.now, endMethod: 'member', endReason: 'Trip cancelled', endedBy: ctx.actor.id, endReceivedAt: ctx.now, updatedAt: ctx.now }).where(eq(tripMembers.id, m.id));
+      await ctx.tx.tripMember.update({ where: { id: m.id }, data: { actualEnd: ctx.now, endMethod: 'member', endReason: 'Trip cancelled', endedBy: ctx.actor.id, endReceivedAt: ctx.now, updatedAt: ctx.now } });
     } else if (!m.actualStart) {
-      await ctx.tx.update(tripMembers).set({ actualEnd: ctx.now, endReason: 'Trip cancelled', updatedAt: ctx.now }).where(eq(tripMembers.id, m.id));
+      await ctx.tx.tripMember.update({ where: { id: m.id }, data: { actualEnd: ctx.now, endReason: 'Trip cancelled', updatedAt: ctx.now } });
     }
     await recomputeClaim(ctx, tripId, m.userId);
   }
@@ -171,14 +167,14 @@ export async function cancelTrip(ctx: Ctx, tripId: string, reason?: string | nul
 export async function candidates(ctx: Ctx, tripId: string, q?: string) {
   const trip = await getTrip(ctx.tx, tripId);
   const ms = await getMembers(ctx.tx, tripId);
-  const rows = await ctx.tx.select({ id: users.id, name: users.name, code: users.employeeCode, first: users.firstMobileLoginAt }).from(users)
-    .where(and(eq(users.departmentId, trip.departmentId), eq(users.active, true)))
-    .orderBy(users.name);
+  const rows = await ctx.tx.user.findMany({
+    where: { departmentId: trip.departmentId, active: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, employeeCode: true },
+  });
   const byUser = new Map(ms.map(m => [m.userId, m]));
   const needle = q?.trim().toLowerCase();
   return rows.filter(r => r.id !== trip.ownerId && (!needle || r.name.toLowerCase().includes(needle))).map(r => {
     const m = byUser.get(r.id);
-    return { userId: r.id, name: r.name, employeeCode: r.code, signedIn: true, status: m ? m.joinStatus : null, selectable: (!m || ['declined', 'withdrawn', 'expired'].includes(m.joinStatus)) };
+    return { userId: r.id, name: r.name, employeeCode: r.employeeCode, signedIn: true, status: m ? m.joinStatus : null, selectable: (!m || ['declined', 'withdrawn', 'expired'].includes(m.joinStatus)) };
   });
 }
 
@@ -189,7 +185,7 @@ export async function invite(ctx: Ctx, tripId: string, userIds: string[]) {
   if (!tripIsLive(trip)) throw conflict('trip_not_live', 'Invitations close when the trip closes.');
   const ids = [...new Set(userIds)].filter(id => id !== ctx.actor.id);
   if (!ids.length) return [];
-  const people = await ctx.tx.select().from(users).where(inArray(users.id, ids));
+  const people = await ctx.tx.user.findMany({ where: { id: { in: ids } } });
   const bad = ids.filter(id => {
     const u = people.find(p => p.id === id);
     return !u || !u.active || u.departmentId !== trip.departmentId;
@@ -202,9 +198,9 @@ export async function invite(ctx: Ctx, tripId: string, userIds: string[]) {
     if (m && (m.joinStatus === 'accepted' || m.joinStatus === 'invited')) continue;
     // People added to a trip join it at once; there is no accept step.
     if (m) {
-      await ctx.tx.update(tripMembers).set({ joinStatus: 'accepted', invitedBy: ctx.actor.id, invitedAt: ctx.now, respondedAt: ctx.now, inviteRemindedAt: null, actualStart: null, startMethod: null, actualEnd: null, endMethod: null, leftAt: null, claimStatus: 'open', updatedAt: ctx.now }).where(eq(tripMembers.id, m.id));
+      await ctx.tx.tripMember.update({ where: { id: m.id }, data: { joinStatus: 'accepted', invitedBy: ctx.actor.id, invitedAt: ctx.now, respondedAt: ctx.now, inviteRemindedAt: null, actualStart: null, startMethod: null, actualEnd: null, endMethod: null, leftAt: null, claimStatus: 'open', updatedAt: ctx.now } });
     } else {
-      await ctx.tx.insert(tripMembers).values({ tripId, userId: id, role: 'member', joinStatus: 'accepted', invitedBy: ctx.actor.id, invitedAt: ctx.now, respondedAt: ctx.now });
+      await ctx.tx.tripMember.create({ data: { tripId, userId: id, role: 'member', joinStatus: 'accepted', invitedBy: ctx.actor.id, invitedAt: ctx.now, respondedAt: ctx.now } });
     }
     invited.push(id);
     await audit(ctx, { action: 'member.invite', entity: 'member', tripId, memberUserId: id, meta: { reinvite: !!m } });
@@ -222,18 +218,20 @@ export async function withdrawInvite(ctx: Ctx, tripId: string, userId: string) {
   if (trip.ownerId !== ctx.actor.id) throw forbidden('Only the trip owner can withdraw a request.', 'owner_only');
   const m = await getMember(ctx.tx, tripId, userId, true);
   if (!m || m.joinStatus !== 'invited') throw conflict('not_pending', 'There is no pending request to withdraw.');
-  await ctx.tx.update(tripMembers).set({ joinStatus: 'withdrawn', respondedAt: ctx.now, updatedAt: ctx.now }).where(eq(tripMembers.id, m.id));
+  await ctx.tx.tripMember.update({ where: { id: m.id }, data: { joinStatus: 'withdrawn', respondedAt: ctx.now, updatedAt: ctx.now } });
   await audit(ctx, { action: 'member.withdraw', entity: 'member', tripId, memberUserId: userId });
   ctx.after.push(() => tripChanged(tripId, 'members'));
 }
 
 /** Trips of this employee that overlap the given window (FR-MEM-09 warning). */
 export async function overlappingTrips(ctx: Ctx, userId: string, trip: Trip) {
-  const rows = await ctx.tx.select({ id: trips.id, ref: trips.ref, name: trips.name, scheduledStart: trips.scheduledStart, tentativeEnd: trips.tentativeEnd, status: trips.status })
-    .from(trips).innerJoin(tripMembers, eq(tripMembers.tripId, trips.id))
-    .where(and(eq(tripMembers.userId, userId), eq(tripMembers.joinStatus, 'accepted'), inArray(trips.status, ['scheduled', 'active', 'extended']),
-      sql`${trips.id} <> ${trip.id}`, sql`${trips.scheduledStart} < ${trip.tentativeEnd}`, sql`${trips.tentativeEnd} > ${trip.scheduledStart}`));
-  return rows;
+  return ctx.tx.trip.findMany({
+    where: {
+      tripMembers: { some: { userId, joinStatus: 'accepted' } }, status: { in: ['scheduled', 'active', 'extended'] },
+      id: { not: trip.id }, scheduledStart: { lt: trip.tentativeEnd }, tentativeEnd: { gt: trip.scheduledStart },
+    },
+    select: { id: true, ref: true, name: true, scheduledStart: true, tentativeEnd: true, status: true },
+  });
 }
 
 /** FR-MEM-03, FR-START-05: accept or decline; accepting after the scheduled start asks when the member started. */
@@ -245,8 +243,8 @@ export async function respond(ctx: Ctx, tripId: string, accept: boolean, startCh
     const late = accept && !m.actualStart && ctx.now.getTime() >= trip.scheduledStart.getTime() && !!startChoice;
     if (late) {
       const at = startChoice === 'scheduled' ? trip.scheduledStart : (deviceTime ?? ctx.now);
-      await ctx.tx.update(tripMembers).set({ actualStart: at, startMethod: 'manual', startDeviceTime: deviceTime ?? null, startReceivedAt: ctx.now, startBackdated: startChoice === 'scheduled', updatedAt: ctx.now }).where(eq(tripMembers.id, m.id));
-      if (trip.status === 'scheduled') await ctx.tx.update(trips).set({ status: 'active', firstStartAt: trip.firstStartAt ?? at, updatedAt: ctx.now }).where(eq(trips.id, tripId));
+      await ctx.tx.tripMember.update({ where: { id: m.id }, data: { actualStart: at, startMethod: 'manual', startDeviceTime: deviceTime ?? null, startReceivedAt: ctx.now, startBackdated: startChoice === 'scheduled', updatedAt: ctx.now } });
+      if (trip.status === 'scheduled') await ctx.tx.trip.update({ where: { id: tripId }, data: { status: 'active', firstStartAt: trip.firstStartAt ?? at, updatedAt: ctx.now } });
       await audit(ctx, { action: 'member.start', entity: 'member', tripId, memberUserId: m.userId, meta: { method: 'manual', lateJoin: true, backdated: startChoice === 'scheduled', at } });
       ctx.after.push(() => tripChanged(tripId, 'members'));
     }
@@ -258,7 +256,7 @@ export async function respond(ctx: Ctx, tripId: string, accept: boolean, startCh
   if (!tripIsLive(trip)) throw conflict('request_closed', trip.status === 'cancelled' ? 'The trip was cancelled.' : 'The trip has closed.', { tripStatus: trip.status });
   const owner = trip.ownerId;
   if (!accept) {
-    await ctx.tx.update(tripMembers).set({ joinStatus: 'declined', respondedAt: ctx.now, updatedAt: ctx.now }).where(eq(tripMembers.id, m.id));
+    await ctx.tx.tripMember.update({ where: { id: m.id }, data: { joinStatus: 'declined', respondedAt: ctx.now, updatedAt: ctx.now } });
     await audit(ctx, { action: 'member.decline', entity: 'member', tripId, memberUserId: m.userId });
     await notify(ctx, [owner], { type: 'join.declined', tripId, title: `${firstName(ctx.actor.name)} declined ${trip.name}`, body: 'You can invite them again from the trip.', data: { tripId } });
     ctx.after.push(() => tripChanged(tripId, 'members'));
@@ -271,8 +269,8 @@ export async function respond(ctx: Ctx, tripId: string, accept: boolean, startCh
     const at = startChoice === 'scheduled' ? trip.scheduledStart : (deviceTime ?? ctx.now);
     Object.assign(patch, { actualStart: at, startMethod: 'manual', startDeviceTime: deviceTime ?? null, startReceivedAt: ctx.now, startBackdated: startChoice === 'scheduled' });
   }
-  await ctx.tx.update(tripMembers).set(patch).where(eq(tripMembers.id, m.id));
-  if (started && trip.status === 'scheduled') await ctx.tx.update(trips).set({ status: 'active', firstStartAt: trip.firstStartAt ?? patch.actualStart!, updatedAt: ctx.now }).where(eq(trips.id, tripId));
+  await ctx.tx.tripMember.update({ where: { id: m.id }, data: patch });
+  if (started && trip.status === 'scheduled') await ctx.tx.trip.update({ where: { id: tripId }, data: { status: 'active', firstStartAt: trip.firstStartAt ?? patch.actualStart!, updatedAt: ctx.now } });
   await audit(ctx, { action: 'member.accept', entity: 'member', tripId, memberUserId: m.userId, meta: { startChoice: startChoice ?? null } });
   if (started) await audit(ctx, { action: 'member.start', entity: 'member', tripId, memberUserId: m.userId, meta: { method: 'manual', lateJoin: true, backdated: startChoice === 'scheduled', at: patch.actualStart } });
   const ms = await getMembers(ctx.tx, tripId);
@@ -292,7 +290,7 @@ export async function startTrip(ctx: Ctx, tripId: string, deviceTime?: Date) {
   if (m!.actualStart) {
     // An offline start that reaches the server after the automatic start keeps the earlier time (FR-START-07).
     if (m!.startMethod === 'automatic' && deviceTime && at.getTime() < m!.actualStart.getTime()) {
-      await ctx.tx.update(tripMembers).set({ actualStart: at, startMethod: 'manual', startDeviceTime: deviceTime, startReceivedAt: ctx.now, updatedAt: ctx.now }).where(eq(tripMembers.id, m!.id));
+      await ctx.tx.tripMember.update({ where: { id: m!.id }, data: { actualStart: at, startMethod: 'manual', startDeviceTime: deviceTime, startReceivedAt: ctx.now, updatedAt: ctx.now } });
       await audit(ctx, { action: 'member.start', entity: 'member', tripId, memberUserId: m!.userId, before: { actualStart: m!.actualStart, method: 'automatic' }, after: { actualStart: at, method: 'manual' }, meta: { offline: true, keptEarlier: true } });
       ctx.after.push(() => tripChanged(tripId, 'members'));
       return { alreadyStarted: true, actualStart: at };
@@ -300,9 +298,9 @@ export async function startTrip(ctx: Ctx, tripId: string, deviceTime?: Date) {
     if (deviceTime) await audit(ctx, { action: 'member.start_ignored', entity: 'member', tripId, memberUserId: m!.userId, meta: { deviceTime, kept: m!.actualStart } });
     return { alreadyStarted: true, actualStart: m!.actualStart };
   }
-  await ctx.tx.update(tripMembers).set({ actualStart: at, startMethod: 'manual', startDeviceTime: deviceTime ?? null, startReceivedAt: ctx.now, updatedAt: ctx.now }).where(eq(tripMembers.id, m!.id));
-  if (trip.status === 'scheduled') await ctx.tx.update(trips).set({ status: 'active', firstStartAt: at, updatedAt: ctx.now, version: sql`${trips.version} + 1` }).where(eq(trips.id, tripId));
-  else if (!trip.firstStartAt || at < trip.firstStartAt) await ctx.tx.update(trips).set({ firstStartAt: at, updatedAt: ctx.now }).where(eq(trips.id, tripId));
+  await ctx.tx.tripMember.update({ where: { id: m!.id }, data: { actualStart: at, startMethod: 'manual', startDeviceTime: deviceTime ?? null, startReceivedAt: ctx.now, updatedAt: ctx.now } });
+  if (trip.status === 'scheduled') await ctx.tx.trip.update({ where: { id: tripId }, data: { status: 'active', firstStartAt: at, updatedAt: ctx.now, version: { increment: 1 } } });
+  else if (!trip.firstStartAt || at < trip.firstStartAt) await ctx.tx.trip.update({ where: { id: tripId }, data: { firstStartAt: at, updatedAt: ctx.now } });
   const earlyMs = trip.scheduledStart.getTime() - at.getTime();
   await audit(ctx, { action: 'member.start', entity: 'member', tripId, memberUserId: m!.userId, after: { actualStart: at }, meta: { method: 'manual', earlyMinutes: earlyMs > 0 ? Math.round(earlyMs / 60000) : 0, offline: !!deviceTime } });
   if (earlyMs > 0) {
@@ -320,7 +318,7 @@ async function finishEnd(ctx: Ctx, trip: Trip, m: Member, byFinance: boolean) {
   const claim = await recomputeClaim(ctx, trip.id, m.userId);
   const closed = await maybeCloseTrip(ctx, trip.id);
   const totals = await claimTotals(ctx.tx, trip.id, m.userId);
-  const who = (await ctx.tx.select({ name: users.name }).from(users).where(eq(users.id, m.userId)))[0]?.name ?? 'A member';
+  const who = (await ctx.tx.user.findUnique({ where: { id: m.userId }, select: { name: true } }))?.name ?? 'A member';
   if (!byFinance && m.userId !== trip.ownerId) {
     await notify(ctx, [trip.ownerId], { type: 'member.ended', tripId: trip.id, title: `${firstName(who)} ended ${trip.name}`, body: closed ? 'Everyone has ended; the trip is closed.' : 'Their claim went to finance.', data: { tripId: trip.id } });
   }
@@ -351,7 +349,7 @@ export async function endTrip(ctx: Ctx, tripId: string, deviceTime?: Date) {
   }
   let at = deviceTime && deviceTime.getTime() <= ctx.now.getTime() + minutes(2) ? deviceTime : ctx.now;
   if (at < m!.actualStart) at = m!.actualStart;
-  await ctx.tx.update(tripMembers).set({ actualEnd: at, endMethod: 'member', endedBy: m!.userId, endDeviceTime: deviceTime ?? null, endReceivedAt: ctx.now, updatedAt: ctx.now }).where(eq(tripMembers.id, m!.id));
+  await ctx.tx.tripMember.update({ where: { id: m!.id }, data: { actualEnd: at, endMethod: 'member', endedBy: m!.userId, endDeviceTime: deviceTime ?? null, endReceivedAt: ctx.now, updatedAt: ctx.now } });
   await audit(ctx, { action: 'member.end', entity: 'member', tripId, memberUserId: m!.userId, after: { actualEnd: at }, meta: { method: 'member', offline: !!deviceTime } });
   const r = await finishEnd(ctx, trip, { ...m!, actualEnd: at }, false);
   return { alreadyEnded: false, endedByFinance: false, actualEnd: at, resumeUntil: new Date(at.getTime() + minutes(30)), ...r };
@@ -365,11 +363,11 @@ export async function resumeTrip(ctx: Ctx, tripId: string) {
   if (m!.endMethod === 'finance') throw conflict('ended_by_finance', 'Finance ended this trip for you. Ask finance to change it.');
   if (ctx.now.getTime() - m!.actualEnd.getTime() > minutes(30)) throw conflict('resume_window_passed', 'Resuming is possible only within 30 minutes of ending.');
   if (trip.status === 'cancelled') throw conflict('trip_not_live', 'This trip was cancelled.');
-  const acted = await ctx.tx.select({ c: sql<number>`count(*)` }).from(expenses).where(and(eq(expenses.tripId, tripId), eq(expenses.userId, m!.userId), isNotNull(expenses.verifiedAt), sql`${expenses.verifiedAt} > ${m!.actualEnd}`));
-  if (Number(acted[0].c) > 0) throw conflict('finance_acted', 'Finance has already started on your claim, so the trip cannot be resumed.');
-  await ctx.tx.update(tripMembers).set({ actualEnd: null, endMethod: null, endedBy: null, endDeviceTime: null, endReceivedAt: null, updatedAt: ctx.now }).where(eq(tripMembers.id, m!.id));
+  const acted = await ctx.tx.expense.count({ where: { tripId, userId: m!.userId, verifiedAt: { gt: m!.actualEnd! } } });
+  if (acted > 0) throw conflict('finance_acted', 'Finance has already started on your claim, so the trip cannot be resumed.');
+  await ctx.tx.tripMember.update({ where: { id: m!.id }, data: { actualEnd: null, endMethod: null, endedBy: null, endDeviceTime: null, endReceivedAt: null, updatedAt: ctx.now } });
   if (trip.status === 'closed') {
-    await ctx.tx.update(trips).set({ status: trip.tentativeEnd.getTime() > ctx.now.getTime() ? 'active' : 'extended', closedAt: null, updatedAt: ctx.now, version: sql`${trips.version} + 1` }).where(eq(trips.id, tripId));
+    await ctx.tx.trip.update({ where: { id: tripId }, data: { status: trip.tentativeEnd.getTime() > ctx.now.getTime() ? 'active' : 'extended', closedAt: null, updatedAt: ctx.now, version: { increment: 1 } } });
   }
   await recomputeClaim(ctx, tripId, m!.userId);
   await audit(ctx, { action: 'member.resume', entity: 'member', tripId, memberUserId: m!.userId, before: { actualEnd: m!.actualEnd }, meta: { reopenedTrip: trip.status === 'closed' } });
@@ -390,9 +388,9 @@ async function removeMemberInternal(ctx: Ctx, tripId: string, userId: string, se
   if (trip.ownerId === userId) throw conflict('owner_cannot_leave', 'The owner cannot leave. Hand the trip to another member first.');
   const m = await getMember(ctx.tx, tripId, userId, true);
   if (!isAccepted(m)) throw notFound('Member');
-  const n = await ctx.tx.select({ c: sql<number>`count(*)` }).from(expenses).where(and(eq(expenses.tripId, tripId), eq(expenses.userId, userId), isNull(expenses.deletedAt)));
-  if (Number(n[0].c) > 0) throw conflict('has_expenses', 'Members with expenses stay on the trip so their claim stays with it.');
-  await ctx.tx.update(tripMembers).set({ joinStatus: 'withdrawn', leftAt: ctx.now, updatedAt: ctx.now }).where(eq(tripMembers.id, m!.id));
+  const n = await ctx.tx.expense.count({ where: { tripId, userId, deletedAt: null } });
+  if (n > 0) throw conflict('has_expenses', 'Members with expenses stay on the trip so their claim stays with it.');
+  await ctx.tx.tripMember.update({ where: { id: m!.id }, data: { joinStatus: 'withdrawn', leftAt: ctx.now, updatedAt: ctx.now } });
   await audit(ctx, { action: self ? 'member.leave' : 'member.remove', entity: 'member', tripId, memberUserId: userId });
   if (self) await notify(ctx, [trip.ownerId], { type: 'member.left', tripId, title: `${firstName(ctx.actor.name)} left ${trip.name}`, body: 'They had no expenses on the trip.', data: { tripId } });
   else await notify(ctx, [userId], { type: 'member.removed', tripId, title: `You were removed from ${trip.name}`, body: `${firstName(ctx.actor.name)} removed you. You had no expenses on it.`, data: { tripId } });
@@ -407,11 +405,11 @@ export async function handOver(ctx: Ctx, tripId: string, newOwnerId: string, byF
   if (!tripIsLive(trip)) throw conflict('trip_not_live', 'This trip is closed or cancelled.');
   const nm = await getMember(ctx.tx, tripId, newOwnerId, true);
   if (!isAccepted(nm)) throw unprocessable('not_member', 'Only a member who accepted can own the trip.');
-  const newOwner = (await ctx.tx.select().from(users).where(eq(users.id, newOwnerId)))[0];
+  const newOwner = await ctx.tx.user.findUnique({ where: { id: newOwnerId } });
   if (!newOwner?.active) throw unprocessable('inactive', 'That person’s account is not active.');
-  await ctx.tx.update(tripMembers).set({ role: 'member', updatedAt: ctx.now }).where(and(eq(tripMembers.tripId, tripId), eq(tripMembers.userId, trip.ownerId)));
-  await ctx.tx.update(tripMembers).set({ role: 'owner', updatedAt: ctx.now }).where(eq(tripMembers.id, nm!.id));
-  await ctx.tx.update(trips).set({ ownerId: newOwnerId, updatedAt: ctx.now, version: sql`${trips.version} + 1` }).where(eq(trips.id, tripId));
+  await ctx.tx.tripMember.updateMany({ where: { tripId, userId: trip.ownerId }, data: { role: 'member', updatedAt: ctx.now } });
+  await ctx.tx.tripMember.update({ where: { id: nm!.id }, data: { role: 'owner', updatedAt: ctx.now } });
+  await ctx.tx.trip.update({ where: { id: tripId }, data: { ownerId: newOwnerId, updatedAt: ctx.now, version: { increment: 1 } } });
   await audit(ctx, { action: byFinance ? 'trip.owner_assigned' : 'trip.handover', entity: 'trip', entityId: tripId, tripId, before: { ownerId: trip.ownerId }, after: { ownerId: newOwnerId } });
   await notify(ctx, [newOwnerId], { type: 'trip.owner', tripId, title: `You now own ${trip.name}`, body: byFinance ? 'Finance made you the owner because the previous owner’s account was deactivated.' : `${firstName(ctx.actor.name)} handed the trip to you.`, data: { tripId } });
   ctx.after.push(() => tripChanged(tripId, 'owner'));
@@ -424,7 +422,7 @@ export async function financeEndMember(ctx: Ctx, tripId: string, userId: string,
   if (!isRunning(m)) throw conflict('not_running', 'This member is not running the trip.');
   if (endAt.getTime() > ctx.now.getTime() + minutes(1)) throw badRequest('validation', 'The end cannot be in the future.', [{ field: 'endAt', message: 'The end cannot be in the future.' }]);
   if (endAt.getTime() < m!.actualStart!.getTime()) throw badRequest('validation', 'The end cannot be before their start.', [{ field: 'endAt', message: `Their start was ${istLabel(m!.actualStart!)}.` }]);
-  await ctx.tx.update(tripMembers).set({ actualEnd: endAt, endMethod: 'finance', endReason: reason, endedBy: ctx.actor.id, endReceivedAt: ctx.now, updatedAt: ctx.now }).where(eq(tripMembers.id, m!.id));
+  await ctx.tx.tripMember.update({ where: { id: m!.id }, data: { actualEnd: endAt, endMethod: 'finance', endReason: reason, endedBy: ctx.actor.id, endReceivedAt: ctx.now, updatedAt: ctx.now } });
   await audit(ctx, { action: 'member.end', entity: 'member', tripId, memberUserId: userId, after: { actualEnd: endAt }, meta: { method: 'finance', reason } });
   await notify(ctx, [userId, trip.ownerId], {
     type: 'member.ended_by_finance', tripId, title: `Finance ended ${userId === trip.ownerId ? 'your' : 'a member’s'} trip on ${trip.name}`,

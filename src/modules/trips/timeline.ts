@@ -1,12 +1,11 @@
 /** Trip timeline (M06·o, W04·d, FR-START-06): lifecycle events in plain words, filtered for the viewer. */
-import { and, asc, eq } from 'drizzle-orm';
-import { schema } from '../../db/client.js';
+import type { Q } from '../../db/client.js';
 import type { Ctx } from '../../lib/context.js';
 import { inr } from '../../lib/money.js';
 import { humanDuration, istLabel } from '../../lib/time.js';
 import { getTrip, userNames } from '../domain.js';
 
-const { auditLog } = schema;
+type AuditRow = NonNullable<Awaited<ReturnType<Q['auditLog']['findFirst']>>>;
 
 const PUBLIC = new Set([
   'trip.create', 'trip.update', 'trip.cancel', 'trip.close', 'trip.extended', 'trip.handover', 'trip.owner_assigned',
@@ -20,7 +19,7 @@ const OWN_ONLY = new Set([
 
 export async function timeline(ctx: Ctx, tripId: string, finance: boolean) {
   const trip = await getTrip(ctx.tx, tripId);
-  const rows = await ctx.tx.select().from(auditLog).where(and(eq(auditLog.tripId, tripId))).orderBy(asc(auditLog.at), asc(auditLog.id));
+  const rows = await ctx.tx.auditLog.findMany({ where: { tripId }, orderBy: [{ at: 'asc' }, { id: 'asc' }] });
   const uid = ctx.actor.id;
   const visible = rows.filter(r => {
     if (finance) return r.action !== 'budget.alert';
@@ -36,7 +35,7 @@ export async function timeline(ctx: Ctx, tripId: string, finance: boolean) {
   });
 }
 
-function describe(r: typeof auditLog.$inferSelect, who: string, meta: Record<string, unknown>, scheduledStart: Date): string {
+function describe(r: AuditRow, who: string, meta: Record<string, unknown>, scheduledStart: Date): string {
   const after = (r.after ?? {}) as Record<string, unknown>;
   const before = (r.before ?? {}) as Record<string, unknown>;
   switch (r.action) {

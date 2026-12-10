@@ -76,8 +76,9 @@ Every variable is documented with comments in .env.example.
 
 3. DATABASE MIGRATIONS
 ----------------------
-Migrations run automatically at start-up. The SQL files in drizzle/ are
-included in this zip and must stay in the deployed files.
+Migrations run automatically at start-up (prisma migrate deploy). The prisma/
+folder and prisma.config.ts must stay in the deployed files. A database first
+built by the old Drizzle migrations is detected and baselined automatically.
 
 To migrate separately, set MIGRATE_ON_START=false and run:
     npm run db:migrate

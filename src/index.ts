@@ -1,11 +1,10 @@
 /** Expenso API server: HTTP + Socket.IO, the scheduler (NFR-14) and the export worker (FR-EXPT-05). */
 import http from 'node:http';
 import jwt from 'jsonwebtoken';
-import { eq } from 'drizzle-orm';
 import { Server } from 'socket.io';
 import { createApp } from './app.js';
 import { config } from './config.js';
-import { db, pool, schema } from './db/client.js';
+import { db, pool } from './db/client.js';
 import { runMigrations } from './db/migrate.js';
 import { startScheduler, stopScheduler } from './jobs/scheduler.js';
 import { log } from './lib/logger.js';
@@ -23,7 +22,7 @@ export function attachRealtime(server: http.Server) {
     try {
       const token = String(socket.handshake.auth?.token ?? '');
       const p = jwt.verify(token, config.JWT_SECRET, { issuer: 'expenso' }) as { sub: string; cl: 'mobile' | 'web' };
-      const u = (await db.select().from(schema.users).where(eq(schema.users.id, p.sub)))[0];
+      const u = await db.user.findUnique({ where: { id: p.sub } });
       if (!u?.active) return next(new Error('deactivated'));
       socket.data.user = { id: u.id, isFinance: u.isFinance, client: p.cl };
       next();
@@ -73,6 +72,8 @@ async function main() {
     stopExportWorker();
     io.close();
     server.close();
+    // The Prisma adapter borrows our pool, so the pool is closed separately after Prisma lets go of it.
+    await db.$disconnect().catch(() => undefined);
     await pool.end().catch(() => undefined);
     process.exit(0);
   };

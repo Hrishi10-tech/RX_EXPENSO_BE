@@ -10,7 +10,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { eq, sql } from 'drizzle-orm';
 import { config } from '../config.js';
 import { runScheduledWork } from '../jobs/scheduler.js';
 import { withTx, type Actor, type Ctx } from '../lib/context.js';
@@ -22,7 +21,7 @@ import * as xs from '../modules/exports/service.js';
 import * as fin from '../modules/finance/service.js';
 import * as locs from '../modules/locations/service.js';
 import * as trips from '../modules/trips/service.js';
-import { db, pool, schema } from './client.js';
+import { db, one, pool, Prisma } from './client.js';
 import { billJpeg, docPdf, ticketJpeg, upiJpeg } from './demo-files.js';
 import { runMigrations } from './migrate.js';
 
@@ -69,7 +68,7 @@ const TIERS: Record<string, { tier: 'staff' | 'manager' | 'admin' | 'super_admin
 };
 export const emailOf = (key: string) => `${key}@xelements.test`;
 
-type UserRow = typeof schema.users.$inferSelect;
+type UserRow = Awaited<ReturnType<typeof db.user.create>>;
 const U: Record<string, UserRow> = {};
 const T: Record<string, string> = {};            // trip ids by story key
 const E: Record<string, string> = {};            // expense ids by story key
@@ -125,14 +124,14 @@ async function addExpense(x: Exp) {
   }));
   E[x.key] = r.expense.id;
   // Demo history was approved by managers long ago; only expenses added after the seed wait for approval.
-  await db.update(schema.expenses).set({ mgrStatus: 'approved', mgrAt: loggedAt }).where(eq(schema.expenses.id, r.expense.id));
+  await db.expense.update({ where: { id: r.expense.id }, data: { mgrStatus: 'approved', mgrAt: loggedAt } });
   if (!x.pendingUpload) {
     for (let i = 0; i < r.uploads.length; i++) {
       await as(x.who, plus(loggedAt, 1), ctx => ex.uploadContent(ctx, r.uploads[i].attachmentId, files[i], 'image/jpeg'));
     }
   }
 }
-const version = async (key: string) => (await db.select({ v: schema.expenses.version }).from(schema.expenses).where(eq(schema.expenses.id, E[key])))[0].v;
+const version = async (key: string) => (await db.expense.findUniqueOrThrow({ where: { id: E[key] }, select: { version: true } })).version;
 const verify = async (fk: string, key: string, when: Date, approvedRs?: number, reason?: string) =>
   web(fk, when, async ctx => fin.verifyExpense(ctx, E[key], await version(key), approvedRs ? Math.round(approvedRs * 100) : null, reason ?? null));
 const query = async (fk: string, key: string, when: Date, remark: string) => web(fk, when, async ctx => fin.queryExpense(ctx, E[key], await version(key), remark));
@@ -343,7 +342,7 @@ function story() {
 
 async function wipe() {
   const tables = ['general_expense_files', 'general_expense_messages', 'general_expenses', 'general_ref_counters', 'audit_log', 'notifications', 'exports', 'payments', 'attachments', 'expense_messages', 'expenses', 'budget_changes', 'budgets', 'locations', 'trip_members', 'trips', 'ref_counters', 'device_tokens', 'otp_codes', 'refresh_tokens', 'user_settings', 'users', 'departments'];
-  await db.execute(sql.raw(`truncate ${tables.join(', ')} restart identity cascade`));
+  await db.$executeRawUnsafe(`truncate ${tables.join(', ')} restart identity cascade`);
   if (config.STORAGE_DRIVER === 'local') {
     for (const dir of [config.STORAGE_DIR]) {
       const full = path.resolve(dir);
@@ -362,24 +361,22 @@ export async function seed(opts: { exports?: boolean; quiet?: boolean; tinyRecei
   const hash = await hashPassword(DEMO_PASSWORD);
   const deptIds: Record<string, string> = {};
   for (const name of DEPTS) {
-    const [d] = await db.insert(schema.departments).values({ name, createdAt: at(-90, '10:00'), updatedAt: at(-90, '10:00') }).returning();
+    const d = await db.department.create({ data: { name, createdAt: at(-90, '10:00'), updatedAt: at(-90, '10:00') } });
     deptIds[name] = d.id;
   }
   for (const p of PEOPLE) {
-    const [u] = await db.insert(schema.users).values({
+    U[p.key] = await db.user.create({ data: {
       employeeCode: p.code, name: p.name, email: emailOf(p.key), phone: p.phone ?? null, designation: DESIGNATION[p.key] ?? null, departmentId: deptIds[p.dept],
       isFinance: !!p.finance, isAdmin: !!p.admin, tier: TIERS[p.key]?.tier ?? 'staff', passwordHash: hash, firstMobileLoginAt: p.neverSignedIn || p.admin ? null : at(-60, '09:30'),
       createdAt: at(-90, '10:00'), updatedAt: at(-90, '10:00'),
-    }).returning();
-    U[p.key] = u;
+    } });
   }
   for (const [k, t] of Object.entries(TIERS)) {
     if (!t.boss) continue;
-    const [u] = await db.update(schema.users).set({ managerId: U[t.boss].id }).where(eq(schema.users.id, U[k].id)).returning();
-    U[k] = u;
+    U[k] = await db.user.update({ where: { id: U[k].id }, data: { managerId: U[t.boss].id } });
   }
   // References continue from where the year's register stood (the prototypes show EXP-2026-00097 onward).
-  await db.insert(schema.refCounters).values({ year: Number(day(-24).slice(0, 4)), last: 96 }).onConflictDoNothing();
+  await db.refCounter.createMany({ data: { year: Number(day(-24).slice(0, 4)), last: 96 }, skipDuplicates: true });
 
   story();
   steps.sort((a, b) => a.at.getTime() - b.at.getTime());
@@ -395,14 +392,14 @@ export async function seed(opts: { exports?: boolean; quiet?: boolean; tinyRecei
   if (opts.exports !== false) {
     const x = await web('meera', new Date(), ctx => xs.requestExport(ctx, T.cath, { scope: 'trip_and_each', formats: ['pdf', 'xlsx', 'zip'] }, 'web'));
     await xs.runQueuedExports();
-    const mtRef = (await db.select({ ref: schema.trips.ref }).from(schema.trips).where(eq(schema.trips.id, T.mt)))[0].ref;
+    const mtRef = (await db.trip.findUniqueOrThrow({ where: { id: T.mt }, select: { ref: true } })).ref;
     await as('arjun', at(0, '15:00'), ctx => xs.logDeviceExport(ctx, T.mt, { formats: ['pdf'], provisional: true, builtAt: at(0, '15:00'), files: [{ format: 'pdf', name: `${mtRef}_Arjun-Mehta_statement_PROVISIONAL.pdf`, size: 2_400_000 }] }));
     const ready = await xs.getExport(x.id);
     if (!opts.quiet) console.log(`export ${ready.status}${ready.error ? `: ${ready.error}` : ''}`);
   }
   if (!opts.quiet) {
-    const counts = await db.execute(sql`select (select count(*) from trips) trips, (select count(*) from expenses) expenses, (select count(*) from attachments) files, (select count(*) from notifications) notifications, (select count(*) from audit_log) audit`);
-    console.log('seeded', counts.rows[0], `day 0 = ${D0}`);
+    const counts = await one(db, Prisma.sql`select (select count(*) from trips) trips, (select count(*) from expenses) expenses, (select count(*) from attachments) files, (select count(*) from notifications) notifications, (select count(*) from audit_log) audit`);
+    console.log('seeded', counts, `day 0 = ${D0}`);
     console.log(`sign in as ${emailOf('arjun')} (mobile), ${emailOf('meera')} (finance web) or ${emailOf('farah')} (admin web), password ${DEMO_PASSWORD}`);
   }
   return { U, T, E, L, D0 };

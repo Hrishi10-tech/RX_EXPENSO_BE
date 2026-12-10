@@ -4,3 +4,4 @@ dist/
 data/
 # Screenshot with the database password
 src/lib/image.png
+src/generated/
