@@ -82,7 +82,7 @@ async function resolveEarlierExpenses(ctx: Ctx, trip: Trip, memberIds: string[],
   for (const m of ms) {
     const held = await heldBudgets(ctx.tx, trip.id, m.userId);
     if (!held.pool && !held.individual) continue;
-    const rows = await ctx.tx.expense.findMany({ where: { tripId: trip.id, userId: m.userId, budgetSource: 'unbudgeted', paidBy: 'self', ...notDeleted }, select: { id: true } });
+    const rows = await ctx.tx.expense.findMany({ where: { tripId: trip.id, userId: m.userId, budgetSource: 'unbudgeted', paidBy: 'office', ...notDeleted }, select: { id: true } });
     const ids = rows.map(r => r.id).filter(id => !onlyIds || onlyIds.has(id));
     if (!ids.length) continue;
     if (held.pool && held.individual) {
@@ -143,7 +143,7 @@ export async function setBudgets(ctx: Ctx, tripId: string, batch: BudgetBatch) {
   if (trip.status === 'cancelled') throw conflict('trip_cancelled', 'The trip was cancelled.');
   await notOnTrip(ctx, tripId, 'set its budgets');
   const members = (await getMembers(ctx.tx, tripId)).filter(isAccepted).map(m => m.userId);
-  const before = await ctx.tx.expense.findMany({ where: { tripId, budgetSource: 'unbudgeted', paidBy: 'self', ...notDeleted }, select: { id: true } });
+  const before = await ctx.tx.expense.findMany({ where: { tripId, budgetSource: 'unbudgeted', paidBy: 'office', ...notDeleted }, select: { id: true } });
   const unbudgetedBefore = new Set(before.map(r => r.id));
   const bs = await activeBudgets(ctx.tx, tripId);
   const affected = new Set<string>();
@@ -183,7 +183,7 @@ export async function previewBudgets(ctx: Ctx, tripId: string, pool: number | nu
     const had = { pool: !!bs.find(b => b.type === 'pool'), ind: !!bs.find(b => b.type === 'individual' && b.memberUserId === m.userId) };
     const will = { pool: hasPool, ind: m.userId in individuals ? individuals[m.userId] !== null : had.ind };
     const rows = await rowsOf<{ src: string | null; c: number; s: number }>(ctx.tx, Prisma.sql`select budget_source::text src, count(*) c, coalesce(sum(amount_paise),0) s from expenses
-      where trip_id = ${tripId}::uuid and user_id = ${m.userId}::uuid and paid_by = 'self' and deleted_at is null group by budget_source`);
+      where trip_id = ${tripId}::uuid and user_id = ${m.userId}::uuid and paid_by = 'office' and deleted_at is null group by budget_source`);
     const get = (s: string) => rows.find(r => r.src === s) ?? { c: 0, s: 0 };
     const unb = get('unbudgeted');
     const effect: Record<string, { count: number; paise: number }> = {};
@@ -232,7 +232,7 @@ export async function verifyExpense(ctx: Ctx, expenseId: string, version: number
   const { e } = await expenseForDecision(ctx, expenseId, version);
   const files = await ctx.tx.attachment.findMany({ where: { expenseId: e.id, kind: 'receipt', deletedAt: null } });
   if (files.some(f => f.status !== 'uploaded')) throw conflict('receipt_pending', 'A receipt is still on the member’s phone. Remind them, or query or reject instead.');
-  if (e.paidBy === 'self' && files.length === 0) throw conflict('receipt_missing', 'This self-paid expense has no receipt.');
+  if (e.paidBy !== 'company' && files.length === 0) throw conflict('receipt_missing', 'This expense has no receipt.');
   let approved: number | null = null;
   if (approvedPaise != null && approvedPaise !== e.amountPaise) {
     if (approvedPaise <= 0 || approvedPaise > e.amountPaise) throw badRequest('validation', 'The approved amount must be between ₹0.01 and the amount claimed.', [{ field: 'approvedPaise', message: 'Out of range.' }]);
@@ -308,7 +308,7 @@ export async function remindReceipt(ctx: Ctx, expenseId: string) {
 
 /* ================= reimbursement ================= */
 
-export interface PaymentInput { amountPaise: number; paidOn: string; mode: 'bank_transfer' | 'upi' | 'cash'; reference?: string | null; proofAttachmentId?: string | null; note?: string | null }
+export interface PaymentInput { amountPaise: number; paidOn: string; mode: 'bank_transfer' | 'upi' | 'cash' | 'payroll'; reference?: string | null; proofAttachmentId?: string | null; note?: string | null }
 
 /** FR-VER-07/08: record a payment against a verified claim; several instalments are allowed. */
 export async function recordPayment(ctx: Ctx, tripId: string, userId: string, p: PaymentInput) {
@@ -328,7 +328,7 @@ export async function recordPayment(ctx: Ctx, tripId: string, userId: string, p:
   await audit(ctx, { action: 'payment.record', entity: 'payment', entityId: pay.id, tripId, memberUserId: userId, after: pay });
   const newStatus = await recomputeClaim(ctx, tripId, userId);
   const left = t.balancePaise - p.amountPaise;
-  const modeLabel = { bank_transfer: 'bank transfer', upi: 'UPI', cash: 'cash' }[p.mode];
+  const modeLabel = { bank_transfer: 'company account transfer', upi: 'UPI', cash: 'cash', payroll: 'salary (payroll)' }[p.mode];
   await notify(ctx, [userId], { type: 'claim.paid', tripId, title: newStatus === 'reimbursed' ? 'Your claim is reimbursed' : 'Part payment recorded', body: `${inr(p.amountPaise)} by ${modeLabel}${p.reference ? `, ref ${p.reference}` : ''} for ${trip.name}.${left > 0 ? ` Balance due ${inr(left)}.` : ''}`, data: { tripId } });
   ctx.after.push(() => tripChanged(tripId, 'payment', { userId }));
   return { payment: pay, claimStatus: newStatus, balancePaise: left };

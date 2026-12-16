@@ -36,7 +36,9 @@ export interface ExpenseInput {
   description: string;
   amountPaise: number;
   paymentMode: 'upi' | 'cash' | 'card' | 'company';
-  paidBy: 'self' | 'company';
+  paidBy: 'self' | 'company' | 'office';
+  /** Own money only: why the office account wasn't used (bank down, card declined, cash only...). */
+  ownReason?: string | null;
   budgetSource?: 'pool' | 'individual' | null;
   remarks?: string | null;
   attachments: AttachmentMeta[];
@@ -66,7 +68,8 @@ function entryFlags(trip: Trip, m: Member, spentAt: Date, now: Date, deviceTime?
 
 /** Resolve the budget source from what the member holds (§6.2); both held means the member must choose. */
 async function resolveSource(ctx: Ctx, tripId: string, userId: string, paidBy: string, chosen?: string | null) {
-  if (paidBy === 'company') return null;
+  // Only office money uses a budget: own money is paid back separately, company bookings use none.
+  if (paidBy !== 'office') return null;
   const held = await heldBudgets(ctx.tx, tripId, userId);
   if (held.pool && held.individual) {
     if (chosen !== 'pool' && chosen !== 'individual') throw unprocessable('budget_source_required', 'Choose Trip pool or My budget for this expense.', { field: 'budgetSource' });
@@ -92,7 +95,7 @@ export async function createExpense(ctx: Ctx, tripId: string, input: ExpenseInpu
 
   const errs: Array<{ field: string; message: string }> = [];
   if (!input.description.trim()) errs.push({ field: 'description', message: 'Say what the expense was for.' });
-  if (input.paidBy === 'self' && input.attachments.length === 0) errs.push({ field: 'attachments', message: 'Attach at least one receipt for a self-paid expense.' });
+  if (input.paidBy !== 'company' && input.attachments.length === 0) errs.push({ field: 'attachments', message: 'Attach at least one receipt.' });
   if (input.attachments.length > MAX_ATTACHMENTS) errs.push({ field: 'attachments', message: `Up to ${MAX_ATTACHMENTS} files per expense.` });
   if (input.paymentMode === 'company' && input.paidBy !== 'company') errs.push({ field: 'paidBy', message: 'Company-paid expenses are paid by the company.' });
   if (input.spentAt.getTime() > ctx.now.getTime() + minutes(5)) errs.push({ field: 'spentAt', message: 'The date and time cannot be in the future.' });
@@ -122,7 +125,7 @@ export async function createExpense(ctx: Ctx, tripId: string, input: ExpenseInpu
   const e = await ctx.tx.expense.create({ data: {
     mgrStatus: mgrStart, mgrAt: mgrStart === 'approved' ? ctx.now : null,
     clientId: input.clientId ?? null, tripId, locationId: location.id, userId: uid, spentAt: input.spentAt, category: input.category,
-    description: input.description.trim(), amountPaise: input.amountPaise, paymentMode: input.paymentMode, paidBy: input.paidBy,
+    description: input.description.trim(), amountPaise: input.amountPaise, paymentMode: input.paymentMode, paidBy: input.paidBy, ownReason: input.paidBy === 'self' ? input.ownReason?.trim() || null : null,
     budgetSource: source, remarks: input.remarks?.trim() || null, flags, deviceTime: input.deviceTime ?? null, receivedAt: ctx.now,
     createdAt: ctx.now, updatedAt: ctx.now,
   } });
@@ -164,7 +167,7 @@ async function ownExpenseForChange(ctx: Ctx, expenseId: string, purpose: 'edit' 
 
 export interface ExpensePatch {
   locationId?: string; spentAt?: Date; category?: ExpenseInput['category']; description?: string; amountPaise?: number;
-  paymentMode?: ExpenseInput['paymentMode']; paidBy?: ExpenseInput['paidBy']; budgetSource?: 'pool' | 'individual' | null; remarks?: string | null;
+  paymentMode?: ExpenseInput['paymentMode']; paidBy?: ExpenseInput['paidBy']; ownReason?: string | null; budgetSource?: 'pool' | 'individual' | null; remarks?: string | null;
 }
 
 /** Own edits apply field by field (last write wins, NFR-02); finance sees the new version (W06·f). */
@@ -182,6 +185,7 @@ export async function updateExpense(ctx: Ctx, expenseId: string, patch: ExpenseP
   if (patch.amountPaise !== undefined) next.amountPaise = patch.amountPaise;
   if (patch.paymentMode) next.paymentMode = patch.paymentMode;
   if (patch.paidBy) next.paidBy = patch.paidBy;
+  if (patch.ownReason !== undefined) next.ownReason = patch.ownReason?.trim() || null;
   if (patch.remarks !== undefined) next.remarks = patch.remarks?.trim() || null;
   const paidBy = next.paidBy ?? e.paidBy;
   const mode = next.paymentMode ?? e.paymentMode;
@@ -224,7 +228,7 @@ export async function deleteExpense(ctx: Ctx, expenseId: string) {
 /** FR-BUD-03/04: a member holding both budgets picks or switches the source of their own expense until verified. */
 export async function setBudgetSource(ctx: Ctx, expenseId: string, source: 'pool' | 'individual') {
   const { e } = await ownExpenseForChange(ctx, expenseId, 'source');
-  if (e.paidBy === 'company') throw conflict('company_paid', 'Company-paid expenses draw on no budget.');
+  if (e.paidBy !== 'office') throw conflict('company_paid', 'Only office-money expenses use a budget.');
   const held = await heldBudgets(ctx.tx, e.tripId, e.userId);
   if (!(held.pool && held.individual)) throw conflict('single_budget', 'You hold only one budget on this trip, so the source is set for you.');
   const u = await ctx.tx.expense.update({ where: { id: e.id }, data: { budgetSource: source, needsBudgetChoice: false, updatedAt: ctx.now, version: { increment: 1 } } });
@@ -291,7 +295,7 @@ export async function deleteAttachment(ctx: Ctx, attachmentId: string) {
   if (a.kind !== 'receipt' || !a.expenseId) throw forbidden('Finance documents are removed in the web app.');
   const { e } = await ownExpenseForChange(ctx, a.expenseId, 'attach');
   const n = await ctx.tx.attachment.count({ where: { expenseId: e.id, kind: 'receipt', deletedAt: null } });
-  if (e.paidBy === 'self' && n <= 1) throw conflict('last_receipt', 'A self-paid expense needs at least one receipt. Add another before deleting this one.');
+  if (e.paidBy !== 'company' && n <= 1) throw conflict('last_receipt', 'An expense needs at least one receipt. Add another before deleting this one.');
   await ctx.tx.attachment.update({ where: { id: a.id }, data: { deletedAt: ctx.now, deletedBy: ctx.actor.id } });
   await ctx.tx.expense.update({ where: { id: e.id }, data: { updatedAt: ctx.now, version: { increment: 1 } } });
   await audit(ctx, { action: 'attachment.delete', entity: 'attachment', entityId: a.id, tripId: a.tripId, memberUserId: a.memberUserId, meta: { expenseId: e.id } });

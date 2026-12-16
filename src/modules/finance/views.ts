@@ -13,6 +13,10 @@ import { tripWindow } from '../locations/service.js';
 export interface TripListQuery {
   status?: string[]; departmentId?: string; ownerId?: string; memberId?: string; from?: string; to?: string;
   budget?: 'pool' | 'individual' | 'unbudgeted' | 'over'; claim?: string; q?: string; sort?: string; page?: number; pageSize?: number;
+  /** Managers watch only their department: trips of their department, or with a member from it or reporting to them, or that they are on. */
+  watchFor?: { userId: string; departmentId: string | null };
+  mineFirst?: boolean;
+  ids?: string[];
 }
 
 /** FR-WEB-02: every trip across departments with filters and search; one query, fine for thousands of trips (NFR-05). */
@@ -20,6 +24,12 @@ export async function tripList(ctx: Ctx, f: TripListQuery) {
   const where: Prisma.Sql[] = [Prisma.sql`true`];
   if (f.status?.length) where.push(Prisma.sql`t.status = any(${f.status.map(s => s.replace(/[^a-z_]/g, ''))}::trip_status[])`);
   if (f.departmentId) where.push(Prisma.sql`t.department_id = ${f.departmentId}::uuid`);
+  if (f.watchFor) {
+    const w = f.watchFor;
+    where.push(Prisma.sql`(t.department_id = ${w.departmentId}::uuid or exists (select 1 from trip_members tm join users mu on mu.id = tm.user_id where tm.trip_id = t.id and tm.join_status in ('accepted','invited')
+      and (mu.department_id = ${w.departmentId}::uuid or mu.manager_id = ${w.userId}::uuid or mu.id = ${w.userId}::uuid)))`);
+  }
+  if (f.ids?.length) where.push(Prisma.sql`t.id = any(${f.ids}::uuid[])`);
   if (f.ownerId) where.push(Prisma.sql`t.owner_id = ${f.ownerId}::uuid`);
   if (f.memberId) where.push(Prisma.sql`exists (select 1 from trip_members tm where tm.trip_id = t.id and tm.user_id = ${f.memberId}::uuid and tm.join_status = 'accepted')`);
   if (f.from) where.push(Prisma.sql`t.tentative_end >= ${f.from}::date`);
@@ -30,7 +40,9 @@ export async function tripList(ctx: Ctx, f: TripListQuery) {
   if (f.budget === 'individual') where.push(Prisma.sql`coalesce(i.n, 0) > 0`);
   if (f.budget === 'unbudgeted') where.push(Prisma.sql`p.alloc is null and coalesce(i.n, 0) = 0`);
   if (f.budget === 'over') where.push(Prisma.sql`((p.alloc is not null and p.spent >= p.alloc) or coalesce(i.over_any, false))`);
-  const order = { start_asc: Prisma.sql`t.scheduled_start asc`, spend_desc: Prisma.sql`coalesce(s.total,0) desc`, ref_desc: Prisma.sql`t.ref desc` }[f.sort ?? ''] ?? Prisma.sql`case when t.status in ('active','extended') then 0 when t.status = 'scheduled' then 1 else 2 end, t.scheduled_start desc`;
+  const mine = Prisma.sql`exists (select 1 from trip_members tm where tm.trip_id = t.id and tm.user_id = ${ctx.actor.id}::uuid and tm.join_status = 'accepted')`;
+  const order0 = { start_asc: Prisma.sql`t.scheduled_start asc`, spend_desc: Prisma.sql`coalesce(s.total,0) desc`, ref_desc: Prisma.sql`t.ref desc` }[f.sort ?? ''] ?? Prisma.sql`case when t.status in ('active','extended') then 0 when t.status = 'scheduled' then 1 else 2 end, t.scheduled_start desc`;
+  const order = f.mineFirst ? Prisma.sql`${mine} desc, ${order0}` : order0;
   const pageSize = Math.min(f.pageSize ?? 50, 200), page = Math.max(f.page ?? 1, 1);
   const draw = drawSql;
   const rows = await rowsOf<Record<string, unknown>>(ctx.tx, Prisma.sql`
@@ -55,7 +67,7 @@ export async function tripList(ctx: Ctx, f: TripListQuery) {
     select t.id, t.ref, t.name, t.status, t.purpose, t.client_event "clientEvent", t.primary_city "primaryCity", t.scheduled_start "scheduledStart", t.tentative_end "tentativeEnd",
            t.first_start_at "firstStartAt", t.closed_at "closedAt", t.cancelled_at "cancelledAt", t.entered_after_start "enteredAfterStart", t.department_id "departmentId", d.name "departmentName",
            (select coalesce(array_agg(tm.user_id), '{}') from trip_members tm join users fu on fu.id = tm.user_id where tm.trip_id = t.id and tm.join_status = 'accepted' and fu.is_finance) "financeMemberIds",
-           t.owner_id "ownerId", u.name "ownerName", u.active "ownerActive",
+           t.owner_id "ownerId", u.name "ownerName", u.active "ownerActive", ${mine} "mine",
            coalesce(s.total, 0) "spendPaise", coalesce(s.n, 0) "expenseCount", coalesce(s.settled, 0) "settledCount", coalesce(s.queries, 0) "queryCount",
            p.alloc "poolPaise", p.spent "poolSpentPaise", coalesce(i.n, 0) "individualCount", coalesce(i.over_any, false) "individualOver",
            coalesce(m.accepted, 0) "memberCount", coalesce(m.invited, 0) "invitedCount", coalesce(m.declined, 0) "declinedCount", coalesce(m.running, 0) "runningCount",
@@ -91,10 +103,11 @@ function memberRow(m: Member, trip: Trip, names: Map<string, { name: string; emp
 }
 
 /** FR-WEB-04: the whole trip for finance. */
-export async function financeTrip(ctx: Ctx, tripId: string) {
+/** [watch]: a manager or Super admin looking on: every expense (also those still with the manager), and nothing to change. */
+export async function financeTrip(ctx: Ctx, tripId: string, watch = false) {
   const trip = await getTrip(ctx.tx, tripId);
   const ms = await getMembers(ctx.tx, tripId);
-  const exps = await ctx.tx.expense.findMany({ where: { tripId, ...notDeleted, mgrStatus: 'approved' }, orderBy: { spentAt: 'desc' } });
+  const exps = await ctx.tx.expense.findMany({ where: { tripId, ...notDeleted, ...(watch ? {} : { mgrStatus: 'approved' as const }) }, orderBy: { spentAt: 'desc' } });
   const owner = await ctx.tx.user.findUnique({ where: { id: trip.ownerId } });
   const names = await userNames(ctx.tx, [...ms.map(m => m.userId), ...exps.map(e => e.userId), trip.ownerId]);
   const files = await attachmentsFor(ctx.tx, exps.map(e => e.id));
@@ -122,14 +135,14 @@ export async function financeTrip(ctx: Ctx, tripId: string) {
     members: ms.map(m => memberRow(m, trip, names)),
     budgets: { pool: budgetsV.find(b => b.type === 'pool') ?? null, individuals: budgetsV.filter(b => b.type === 'individual').map(b => ({ ...b, memberName: names.get(b.memberUserId!)?.name ?? '' })) },
     locations: locs.map(l => ({ ...l, expenseCount: exps.filter(e => e.locationId === l.id).length, totalPaise: exps.filter(e => e.locationId === l.id).reduce((s, e) => s + e.amountPaise, 0) })),
-    expenses: exps.map(e => expenseDto(e, { viewerId: null, finance: true, names, files: files.get(e.id) ?? [], messages: msgs.get(e.id) })),
+    expenses: exps.map(e => ({ ...expenseDto(e, { viewerId: null, finance: true, names, files: files.get(e.id) ?? [], messages: msgs.get(e.id) }), mgrStatus: e.mgrStatus, mgrRemark: e.mgrRemark })),
     claims,
     totals: { spendPaise: totalSpend, expenseCount: exps.length, receiptCount: receipts.length, pendingUploads: receipts.filter(r => r.status !== 'uploaded').length, documentCount: docs.length },
     categories: [...cats.entries()].sort((a, b) => b[1] - a[1]).map(([category, totalPaise]) => ({ category, totalPaise, pct: totalSpend ? Math.round(totalPaise / totalSpend * 100) : 0 })),
     documents: docs.map(d => ({ ...attachmentDto(d), note: d.note, memberUserId: d.memberUserId, expenseId: d.expenseId, uploadedBy: d.uploadedBy, uploadedByName: uploaderNames.get(d.uploadedBy)?.name ?? '', visibleToMember: d.visibleToMember, canDelete: d.uploadedBy === ctx.actor.id })),
     payments: pays.map(p => ({ ...p, recordedByName: uploaderNames.get(p.recordedBy)?.name ?? '' })),
     exports: exportRows.map(x => exportDto(x, { tripRef: trip.ref, tripName: trip.name, requestedByName: uploaderNames.get(x.requestedBy)?.name ?? '', memberName: x.memberUserId ? names.get(x.memberUserId)?.name ?? null : null })),
-    viewer: { isMember: isAccepted(me), canSetBudgets: !isAccepted(me) && trip.status !== 'cancelled' },
+    viewer: { isMember: isAccepted(me), canSetBudgets: !watch && !isAccepted(me) && trip.status !== 'cancelled', watch },
     financeUsers: await financeUsersFor(ctx, tripId),
   };
 }

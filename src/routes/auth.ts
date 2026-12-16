@@ -54,15 +54,16 @@ authRouter.post('/me/password', requireAuth, async (req, res) => {
   res.status(204).end();
 });
 
-/** Colleagues the member can invite before the trip exists (M03 to M04, offline creation). */
+/** People the member can add before the trip exists (M03 to M04, offline creation): anyone active, from every department. */
 authRouter.get('/me/colleagues', requireAuth, async (req, res) => {
   const u = me(req);
   const q = String(req.query.q ?? '').trim().toLowerCase();
-  const rows = await db.user.findMany({
-    where: { departmentId: u.departmentId!, active: true }, select: { id: true, name: true, employeeCode: true, designation: true }, orderBy: { name: 'asc' },
-  });
-  res.json(rows.filter(r => r.id !== u.id && (!q || r.name.toLowerCase().includes(q)))
-    .map(r => ({ userId: r.id, name: r.name, employeeCode: r.employeeCode, designation: r.designation, signedIn: true, selectable: true })));
+  const rows = (await db.user.findMany({
+    where: { active: true }, orderBy: [{ department: { name: 'asc' } }, { name: 'asc' }],
+    select: { id: true, name: true, employeeCode: true, designation: true, departmentId: true, department: { select: { name: true } } },
+  })).map(r => ({ ...r, department: r.department.name }));
+  res.json(rows.filter(r => r.id !== u.id && (!q || r.name.toLowerCase().includes(q) || r.department.toLowerCase().includes(q)))
+    .map(r => ({ userId: r.id, name: r.name, employeeCode: r.employeeCode, designation: r.designation, departmentId: r.departmentId, department: r.department, sameDepartment: r.departmentId === u.departmentId, signedIn: true, selectable: true })));
 });
 
 authRouter.post('/me/device-tokens', requireAuth, async (req, res) => {

@@ -106,10 +106,12 @@ const photoName = (t: Date, i = 0) => `IMG_${istDate(t).replace(/-/g, '')}_${ist
 
 interface Exp {
   key: string; who: string; trip: string; at: Date; cat: ex.ExpenseInput['category']; desc: string; rs: number;
-  mode: 'upi' | 'cash' | 'card' | 'company'; paidBy?: 'self' | 'company'; source?: 'pool' | 'individual'; remarks?: string; loc?: string;
+  mode: 'upi' | 'cash' | 'card' | 'company'; paidBy?: 'self' | 'company' | 'office'; ownReason?: string; source?: 'pool' | 'individual'; remarks?: string; loc?: string;
   receipts: Receipt[]; pendingUpload?: boolean; loggedAfterMin?: number;
 }
 
+/** Demo: on these trips UPI and card spends come from the trip's office account (they use the budget); cash is own money. */
+const OFFICE_TRIPS = new Set(['cbe', 'vizag', 'mt', 'pune', 'kochi']);
 const loggedAtOf = (x: { at: Date; loggedAfterMin?: number }) => plus(x.at, x.loggedAfterMin ?? 2);
 async function addExpense(x: Exp) {
   const loggedAt = loggedAtOf(x);
@@ -118,7 +120,7 @@ async function addExpense(x: Exp) {
   const files = await Promise.all(x.receipts.map(r => render(r, x.at, amountPaise, payer)));
   const r = await as(x.who, loggedAt, ctx => ex.createExpense(ctx, T[x.trip], {
     clientId: crypto.randomUUID(), locationId: x.loc ? L[x.loc] : null, spentAt: x.at, category: x.cat, description: x.desc, amountPaise,
-    paymentMode: x.mode, paidBy: x.paidBy ?? (x.mode === 'company' ? 'company' : 'self'), budgetSource: x.source ?? null, remarks: x.remarks ?? null,
+    paymentMode: x.mode, paidBy: x.paidBy ?? (x.mode === 'company' ? 'company' : OFFICE_TRIPS.has(x.trip) && x.mode !== 'cash' ? 'office' : 'self'), ownReason: x.ownReason ?? null, budgetSource: x.source ?? null, remarks: x.remarks ?? null,
     attachments: files.map((f, i) => ({ clientId: crypto.randomUUID(), name: photoName(x.at, i), mime: 'image/jpeg', size: f.length, capturedAt: plus(x.at, i) })),
     confirmDuplicate: true, deviceTime: loggedAt,
   }));

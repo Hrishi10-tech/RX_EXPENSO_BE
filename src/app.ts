@@ -15,6 +15,7 @@ import { adminRouter } from './routes/admin.js';
 import { authRouter } from './routes/auth.js';
 import { exportsRouter } from './routes/exports.js';
 import { financeRouter } from './routes/finance.js';
+import { monitorRouter } from './routes/monitor.js';
 import { financeGeneralRouter, generalRouter } from './routes/general.js';
 import { memberRouter } from './routes/member.js';
 import { approvalsRouter } from './routes/approvals.js';
@@ -88,6 +89,7 @@ export function createApp() {
   api.use(exportsRouter);
   api.use('/admin', adminRouter);
   api.use('/approvals', approvalsRouter);
+  api.use('/monitor', monitorRouter);
   api.use('/finance/general-expenses', financeGeneralRouter);
   api.use('/finance', financeRouter);
   api.use(generalRouter);

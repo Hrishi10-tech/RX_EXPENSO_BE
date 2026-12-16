@@ -53,8 +53,8 @@ export function visibleTo(viewerId: string): Prisma.ExpenseWhereInput {
 export const visibleToSql = (viewerId: string) => Prisma.sql`(e.budget_source = 'pool' or e.user_id = ${viewerId}::uuid)`;
 export const notDeleted = { deletedAt: null } satisfies Prisma.ExpenseWhereInput;
 
-/** Amount an expense (aliased `e`) draws from its budget: approved amount if set, never for rejected or company-paid (FR-BUD-02). */
-export const drawSql = Prisma.sql`case when e.paid_by = 'self' and e.verification <> 'rejected' then coalesce(e.approved_paise, e.amount_paise) else 0 end`;
+/** Amount an expense (aliased `e`) draws from its budget: only office money (the trip's office account) does; own money is paid back separately and company bookings use none. */
+export const drawSql = Prisma.sql`case when e.paid_by = 'office' and e.verification <> 'rejected' then coalesce(e.approved_paise, e.amount_paise) else 0 end`;
 
 export async function activeBudgets(q: Q, tripId: string): Promise<Budget[]> {
   return q.budget.findMany({ where: { tripId, removedAt: null } });
@@ -105,7 +105,7 @@ export async function heldBudgets(q: Q, tripId: string, userId: string) {
 }
 
 export interface ClaimTotals {
-  totalPaise: number; companyPaise: number; selfPaise: number; rejectedPaise: number;
+  totalPaise: number; companyPaise: number; selfPaise: number; officePaise: number; rejectedPaise: number;
   reimbursablePaise: number; paidPaise: number; balancePaise: number;
   count: number; verified: number; query: number; rejected: number; pending: number;
   poolPaise: number; individualPaise: number; unbudgetedPaise: number; missingReceipts: number;
@@ -113,12 +113,13 @@ export interface ClaimTotals {
 
 export async function claimTotals(q: Q, tripId: string, userId: string): Promise<ClaimTotals> {
   const x = (await one<{
-    total: number; company: number; self: number; rejected: number; reimbursable: number; pool: number; individual: number; unbudgeted: number;
+    total: number; company: number; self: number; office: number; rejected: number; reimbursable: number; pool: number; individual: number; unbudgeted: number;
     count: number; verified: number; query: number; rejectedN: number; pending: number; missing: number;
   }>(q, Prisma.sql`select
     coalesce(sum(e.amount_paise), 0) total,
     coalesce(sum(case when e.paid_by = 'company' then e.amount_paise else 0 end), 0) company,
     coalesce(sum(case when e.paid_by = 'self' then e.amount_paise else 0 end), 0) self,
+    coalesce(sum(case when e.paid_by = 'office' then e.amount_paise else 0 end), 0) office,
     coalesce(sum(case when e.verification = 'rejected' then e.amount_paise else 0 end), 0) rejected,
     coalesce(sum(case when e.paid_by = 'self' and e.verification = 'verified' then coalesce(e.approved_paise, e.amount_paise) else 0 end), 0) reimbursable,
     coalesce(sum(case when e.budget_source = 'pool' then e.amount_paise else 0 end), 0) pool,
@@ -129,13 +130,13 @@ export async function claimTotals(q: Q, tripId: string, userId: string): Promise
     count(*) filter (where e.verification = 'query') query,
     count(*) filter (where e.verification = 'rejected') "rejectedN",
     count(*) filter (where e.verification = 'pending') pending,
-    count(*) filter (where e.paid_by = 'self' and not exists (select 1 from attachments a where a.expense_id = e.id and a.kind = 'receipt' and a.deleted_at is null and a.status = 'uploaded')) missing
+    count(*) filter (where e.paid_by in ('self','office') and not exists (select 1 from attachments a where a.expense_id = e.id and a.kind = 'receipt' and a.deleted_at is null and a.status = 'uploaded')) missing
     from expenses e
     where e.trip_id = ${tripId}::uuid and e.user_id = ${userId}::uuid and e.deleted_at is null and e.mgr_status = 'approved'`))!;
   const paid = await one<{ s: number }>(q, Prisma.sql`select coalesce(sum(amount_paise), 0) s from payments where trip_id = ${tripId}::uuid and member_user_id = ${userId}::uuid`);
   const paidPaise = Number(paid?.s ?? 0);
   return {
-    totalPaise: x.total, companyPaise: x.company, selfPaise: x.self, rejectedPaise: x.rejected,
+    totalPaise: x.total, companyPaise: x.company, selfPaise: x.self, officePaise: x.office, rejectedPaise: x.rejected,
     reimbursablePaise: x.reimbursable, paidPaise, balancePaise: x.reimbursable - paidPaise,
     count: x.count, verified: x.verified, query: x.query, rejected: x.rejectedN, pending: x.pending,
     poolPaise: x.pool, individualPaise: x.individual, unbudgetedPaise: x.unbudgeted, missingReceipts: x.missing,

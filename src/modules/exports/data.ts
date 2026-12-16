@@ -22,8 +22,9 @@ export type PaymentRow = Row<ReturnType<Q['payment']['findFirst']>>;
 
 export const SCOPE_LABEL: Record<Scope, string> = { trip: 'Whole trip', member: 'One member', each: 'Each member separately', trip_and_each: 'Whole trip and each member' };
 export const DOC_LABEL: Record<string, string> = { payment_proof: 'Payment proof', invoice: 'Invoice', approval_note: 'Approval note', bank_statement: 'Bank statement', other: 'Document' };
-export const MODE_LABEL: Record<string, string> = { upi: 'UPI', cash: 'Cash', card: 'Card', company: 'Company-paid' };
-export const PAY_MODE_LABEL: Record<string, string> = { bank_transfer: 'Bank transfer', upi: 'UPI', cash: 'Cash' };
+export const MODE_LABEL: Record<string, string> = { upi: 'UPI', cash: 'Cash', card: 'Card', company: 'Booked by office' };
+export const PAID_FROM_LABEL: Record<string, string> = { office: 'Office money', self: 'Own money', company: 'Booked by office' };
+export const PAY_MODE_LABEL: Record<string, string> = { bank_transfer: 'Company account transfer', upi: 'UPI from company account', cash: 'Cash from accounts', payroll: 'Salary / payroll' };
 export const SOURCE_LABEL: Record<string, string> = { pool: 'Trip pool', individual: 'Individual', unbudgeted: 'Unbudgeted' };
 export const VERIFY_LABEL: Record<string, string> = { pending: 'Pending', verified: 'Verified', query: 'Query', rejected: 'Rejected' };
 export const CLAIM_LABEL: Record<string, string> = { open: 'Open', ready: 'Ready for verification', verified: 'Verified', part_paid: 'Part paid', reimbursed: 'Reimbursed' };
@@ -55,7 +56,7 @@ export interface MemberData {
   member: Member;
   expenses: ExpenseItem[];
   /** Totals over the expenses in this export (the location or date limit applies). */
-  scoped: { totalPaise: number; companyPaise: number; selfPaise: number; rejectedPaise: number; approvedPaise: number; count: number; unbudgetedPaise: number };
+  scoped: { totalPaise: number; companyPaise: number; selfPaise: number; officePaise: number; rejectedPaise: number; approvedPaise: number; count: number; unbudgetedPaise: number };
   /** Whole-claim totals from the ledger: payments are not tied to a location or a date. */
   claim: ClaimTotals;
   individual: BudgetView | null;
@@ -204,6 +205,7 @@ export async function loadWith(q: Q, tripId: string, o: LoadOptions): Promise<Ex
         totalPaise: sum(e => e.amountPaise),
         companyPaise: sum(e => (e.paidBy === 'company' ? e.amountPaise : 0)),
         selfPaise: sum(e => (e.paidBy === 'self' ? e.amountPaise : 0)),
+        officePaise: sum(e => (e.paidBy === 'office' ? e.amountPaise : 0)),
         rejectedPaise: sum(e => (e.verification === 'rejected' ? e.amountPaise : 0)),
         approvedPaise: sum(e => (e.paidBy === 'self' && e.verification === 'verified' ? e.approvedPaise ?? e.amountPaise : 0)),
         unbudgetedPaise: sum(e => (e.budgetSource === 'unbudgeted' ? e.amountPaise : 0)),
@@ -234,7 +236,7 @@ export async function loadWith(q: Q, tripId: string, o: LoadOptions): Promise<Ex
   else if (unverified.length > 1) reasons.push(`${unverified.length} claims aren’t verified yet: ${unverified.map(u => u.name).join(', ')}.`);
 
   const missing = members.flatMap(m => m.expenses
-    .filter(it => it.e.paidBy === 'self' && !it.files.some(f => f.received))
+    .filter(it => it.e.paidBy !== 'company' && !it.files.some(f => f.received))
     .map(it => ({ expenseId: it.e.id, userId: m.userId, memberName: m.name, description: it.e.description, spentAt: it.e.spentAt, amountPaise: it.e.amountPaise, category: it.e.category })));
 
   return {

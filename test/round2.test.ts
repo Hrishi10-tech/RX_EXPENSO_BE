@@ -50,7 +50,7 @@ describe('budgets saved together (FR-BUD-03)', () => {
     const swap = await meera.put(`/finance/trips/${S.T.kochi}/budgets`, { pool: null, individuals: { [S.U.farhan.id]: { amountPaise: 500000 } } });
     expect(swap.status).toBe(200);
     const rows = await db.expense.findMany({ where: { tripId: S.T.kochi } });
-    expect(rows.filter(e => e.userId === S.U.farhan.id && e.paidBy === 'self').every(e => e.budgetSource === 'unbudgeted')).toBe(true);
+    expect(rows.filter(e => e.userId === S.U.farhan.id && e.paidBy === 'office').every(e => e.budgetSource === 'unbudgeted')).toBe(true);
   });
 });
 
@@ -146,7 +146,8 @@ describe('member additions', () => {
     const names = r.body.map((c: { name: string }) => c.name);
     expect(names).toContain('Divya Raman');
     expect(names).not.toContain('Arjun Mehta');
-    expect(names).not.toContain('Suresh Babu');
+    expect(names).toContain('Suresh Babu'); // other departments can be added too
+    expect(r.body.find((c: { name: string }) => c.name === 'Suresh Babu')).toMatchObject({ department: 'Service', sameDepartment: false });
     expect(r.body.find((c: { name: string }) => c.name === 'Aditi Rao').selectable).toBe(true); // added people join at once, signed in or not
   });
 

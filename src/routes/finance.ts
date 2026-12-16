@@ -124,7 +124,7 @@ financeRouter.post('/expenses/:id/remind', async (req, res) => {
 
 /* ---------- reimbursement ---------- */
 financeRouter.post('/trips/:id/claims/:userId/payments', async (req, res) => {
-  const b = parse(z.object({ amountPaise: zPaise, paidOn: zDate, mode: z.enum(['bank_transfer', 'upi', 'cash']), reference: z.string().max(80).nullish(), proofAttachmentId: zId.nullish(), note: z.string().max(500).nullish() }), req.body);
+  const b = parse(z.object({ amountPaise: zPaise, paidOn: zDate, mode: z.enum(['bank_transfer', 'upi', 'cash', 'payroll']), reference: z.string().max(80).nullish(), proofAttachmentId: zId.nullish(), note: z.string().max(500).nullish() }), req.body);
   res.status(201).json(await run(req, ctx => fin.recordPayment(ctx, id(req), id(req, 'userId'), b)));
 });
 financeRouter.post('/trips/:id/claims/:userId/reopen', async (req, res) => {

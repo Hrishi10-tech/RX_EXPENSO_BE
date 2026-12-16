@@ -20,8 +20,9 @@ export async function managesUser(actor: Pick<Actor, 'id' | 'isAdmin' | 'tier'>,
   if (!actor.id || actor.id === ownerId) return false;
   if (actor.isAdmin) return true;
   if (actor.tier !== 'manager') return false;
-  const o = await q.user.findUnique({ where: { id: ownerId }, select: { managerId: true } });
-  return o?.managerId === actor.id;
+  const o = await q.user.findUnique({ where: { id: ownerId }, select: { managerId: true, tier: true } });
+  // A manager's own expenses are approved by a Super admin, never by another manager.
+  return o?.managerId === actor.id && o.tier === 'staff';
 }
 
 /** First state of a new expense, and who is told. */
@@ -29,7 +30,7 @@ export async function startApproval(ctx: Ctx, what: { kind: Kind; id: string; re
   const uid = ctx.actor.id!;
   if (ctx.actor.isAdmin) return { mgrStatus: 'approved' as const };
   const owner = await ctx.tx.user.findUnique({ where: { id: uid }, select: { managerId: true } });
-  const mgr = owner?.managerId ? await ctx.tx.user.findFirst({ where: { id: owner.managerId, active: true } }) : null;
+  const mgr = owner?.managerId && ctx.actor.tier === 'staff' ? await ctx.tx.user.findFirst({ where: { id: owner.managerId, active: true } }) : null;
   const to = mgr ? [mgr.id] : (await ctx.tx.user.findMany({ where: { isAdmin: true, active: true }, select: { id: true } })).map(x => x.id);
   await notify(ctx, to, {
     type: 'approval.requested', title: `${first(ctx.actor.name)} sent an expense for approval`,
@@ -48,7 +49,7 @@ async function toFinance(ctx: Ctx, kind: Kind, id: string, who: { name: string; 
 
 export async function listApprovals(ctx: Ctx, status: 'awaiting' | 'done') {
   const a = ctx.actor;
-  const user = { id: { not: a.id ?? undefined }, ...(a.isAdmin ? {} : { managerId: a.id }) };
+  const user = { id: { not: a.id ?? undefined }, ...(a.isAdmin ? {} : { managerId: a.id, tier: 'staff' as const }) };
   const mgrStatus = status === 'awaiting' ? 'awaiting' as const : { in: ['approved' as const, 'rejected' as const, 'query' as const] };
   const tripRows = await ctx.tx.expense.findMany({
     where: { deletedAt: null, mgrStatus, user }, include: { user: true, trip: true }, orderBy: { createdAt: 'desc' }, take: 100,
@@ -73,7 +74,7 @@ export async function listApprovals(ctx: Ctx, status: 'awaiting' | 'done') {
 export async function awaitingCount(ctx: Ctx) {
   const a = ctx.actor;
   if (!a.isAdmin && a.tier !== 'manager') return 0;
-  const scope = a.isAdmin ? Prisma.sql`true` : Prisma.sql`u.manager_id = ${a.id}::uuid`;
+  const scope = a.isAdmin ? Prisma.sql`true` : Prisma.sql`u.manager_id = ${a.id}::uuid and u.tier = 'staff'`;
   const r = await one<{ n: number }>(ctx.tx, Prisma.sql`select
     (select count(*) from expenses e join users u on u.id = e.user_id where e.mgr_status = 'awaiting' and e.deleted_at is null and u.id <> ${a.id}::uuid and ${scope}) +
     (select count(*) from general_expenses g join users u on u.id = g.user_id where g.mgr_status = 'awaiting' and g.deleted_at is null and u.id <> ${a.id}::uuid and ${scope}) n`);

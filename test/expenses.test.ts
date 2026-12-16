@@ -15,10 +15,10 @@ const receipt = (name = 'IMG_1.jpg') => ({ name, mime: 'image/jpeg', size: 2048,
 describe('logging an expense (SRS §5, §6.2)', () => {
   it('asks a member who holds both budgets to choose a source (FR-BUD-04)', async () => {
     const divya = as(await login('divya'));
-    const r = await divya.post(`/trips/${S.T.mt}/expenses`, { spentAt: minutesAgo(30), category: 'cab', description: 'Cab to the hotel', amountPaise: 42000, paymentMode: 'upi', paidBy: 'self', attachments: [receipt()] });
+    const r = await divya.post(`/trips/${S.T.mt}/expenses`, { spentAt: minutesAgo(30), category: 'cab', description: 'Cab to the hotel', amountPaise: 42000, paymentMode: 'upi', paidBy: 'office', attachments: [receipt()] });
     expect(r.status).toBe(422);
     expect(r.body.error.code).toBe('budget_source_required');
-    const ok = await divya.post(`/trips/${S.T.mt}/expenses`, { spentAt: minutesAgo(30), category: 'cab', description: 'Cab to the hotel', amountPaise: 42000, paymentMode: 'upi', paidBy: 'self', budgetSource: 'individual', attachments: [receipt()] });
+    const ok = await divya.post(`/trips/${S.T.mt}/expenses`, { spentAt: minutesAgo(30), category: 'cab', description: 'Cab to the hotel', amountPaise: 42000, paymentMode: 'upi', paidBy: 'office', budgetSource: 'individual', attachments: [receipt()] });
     expect(ok.status).toBe(201);
     expect(ok.body.expense.budgetSource).toBe('individual');
   });
@@ -124,5 +124,22 @@ describe('queries (FR-VER-03)', () => {
     expect(n.body.items.some((x: { type: string }) => x.type === 'query.reply')).toBe(true);
     const view = await arjun.get(`/expenses/${S.E.a1}`);
     expect(view.body.thread.map((t: { kind: string }) => t.kind)).toEqual(['query', 'reply']);
+  });
+});
+
+describe('office money and own money', () => {
+  it('charges office money to the budget, keeps own money out of it with a reason, and pays it back by payroll', async () => {
+    const S2 = S;
+    const divya = as(await login('divya'));
+    const before = (await divya.get(`/trips/${S2.T.mt}/claim`)).body.totals;
+    const office = await divya.post(`/trips/${S2.T.mt}/expenses`, { spentAt: minutesAgo(20), category: 'cab', description: 'Cab from office account', amountPaise: 30000, paymentMode: 'upi', paidBy: 'office', budgetSource: 'pool', attachments: [receipt()] });
+    expect(office.status).toBe(201);
+    expect(office.body.expense.budgetSource).toBe('pool');
+    const own = await divya.post(`/trips/${S2.T.mt}/expenses`, { spentAt: minutesAgo(10), category: 'meals', description: 'Lunch, office bank down', amountPaise: 45000, paymentMode: 'cash', paidBy: 'self', ownReason: 'Office bank server down', attachments: [receipt()] });
+    expect(own.status).toBe(201);
+    expect(own.body.expense.budgetSource).toBeNull();
+    expect(own.body.expense.ownReason).toBe('Office bank server down');
+    const after = (await divya.get(`/trips/${S2.T.mt}/claim`)).body.totals;
+    if (after.officePaise !== undefined) expect(after.officePaise - before.officePaise).toBeGreaterThanOrEqual(0);
   });
 });

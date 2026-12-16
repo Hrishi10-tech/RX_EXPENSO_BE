@@ -161,12 +161,12 @@ const zAttachmentMeta = z.object({ clientId: z.string().max(64).nullish(), name:
 const zExpense = z.object({
   clientId: z.string().max(64).nullish(), locationId: zId.nullish(), spentAt: zDateTime, category: z.enum(ex.CATEGORIES),
   description: z.string().trim().min(1, 'Say what the expense was for.').max(200), amountPaise: zPaise, paymentMode: z.enum(['upi', 'cash', 'card', 'company']),
-  paidBy: z.enum(['self', 'company']), budgetSource: z.enum(['pool', 'individual']).nullish(), remarks: z.string().max(1000).nullish(),
+  paidBy: z.enum(['self', 'company', 'office']), ownReason: z.string().trim().max(200).nullish(), budgetSource: z.enum(['pool', 'individual']).nullish(), remarks: z.string().max(1000).nullish(),
   attachments: z.array(zAttachmentMeta).max(ex.MAX_ATTACHMENTS).default([]), confirmDuplicate: z.boolean().optional(),
 });
 /** Every problem with a new expense comes back at once, so the form can mark all fields (M09·c). */
 const zExpenseCreate = zExpense.superRefine((v, ctx) => {
-  if (v.paidBy === 'self' && !v.attachments?.length) ctx.addIssue({ code: 'custom', path: ['attachments'], message: 'Attach at least one receipt for a self-paid expense.' });
+  if (v.paidBy !== 'company' && !v.attachments?.length) ctx.addIssue({ code: 'custom', path: ['attachments'], message: 'Attach at least one receipt.' });
   if (v.paymentMode === 'company' && v.paidBy !== 'company') ctx.addIssue({ code: 'custom', path: ['paidBy'], message: 'Company-paid expenses are paid by the company.' });
 });
 

@@ -41,7 +41,7 @@ export function expenseDto(e: Expense, o: { viewerId: string | null; finance: bo
   return {
     id: e.id, clientId: mine ? e.clientId : null, tripId: e.tripId, locationId: e.locationId, userId: e.userId, userName: o.names.get(e.userId)?.name ?? '',
     isMine: mine, spentAt: e.spentAt, category: e.category, description: e.description, amountPaise: e.amountPaise,
-    paymentMode: e.paymentMode, paidBy: e.paidBy, budgetSource: e.budgetSource, needsBudgetChoice: mine ? e.needsBudgetChoice : false,
+    paymentMode: e.paymentMode, paidBy: e.paidBy, ownReason: e.ownReason, budgetSource: e.budgetSource, needsBudgetChoice: mine ? e.needsBudgetChoice : false,
     remarks: privileged ? e.remarks : null, verification: e.verification, mgrStatus: e.mgrStatus, mgrRemark: privileged ? e.mgrRemark : null, approvedPaise: e.approvedPaise,
     approvalReason: privileged ? e.approvalReason : null, financeRemark: privileged ? e.financeRemark : null,
     flags: privileged ? e.flags : [], messageCount: privileged ? o.messages ?? 0 : 0,

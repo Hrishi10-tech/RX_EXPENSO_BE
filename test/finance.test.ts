@@ -18,7 +18,7 @@ describe('finance console (SRS §7)', () => {
     const names = r.body.items.map((t: { name: string }) => t.name);
     expect(names).toEqual(expect.arrayContaining(['MedTech Expo · Bengaluru & Mysuru', 'Distributor review · Coimbatore', 'Clinical training · Kochi']));
     const over = await meera.get('/finance/trips?budget=over');
-    expect(over.body.items.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining(['Distributor review · Coimbatore', 'Cath lab install · Hyderabad']));
+    expect(over.body.items.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining(['Distributor review · Coimbatore']));
   });
 
   it('shows the dashboard numbers (FR-WEB-07)', async () => {

@@ -415,7 +415,7 @@ export async function financeNote(ctx: Ctx, id: string, body: string) {
   return m;
 }
 
-export interface GeneralPayment { amountPaise: number; paidOn: string; mode: 'bank_transfer' | 'upi' | 'cash'; reference?: string | null; note?: string | null }
+export interface GeneralPayment { amountPaise: number; paidOn: string; mode: 'bank_transfer' | 'upi' | 'cash' | 'payroll'; reference?: string | null; note?: string | null }
 
 /** Pay a verified expense in full (the approved amount). The expense is then Reimbursed and locked. */
 export async function payGeneral(ctx: Ctx, id: string, p: GeneralPayment) {
@@ -432,7 +432,7 @@ export async function payGeneral(ctx: Ctx, id: string, p: GeneralPayment) {
     paidBy: ctx.actor.id, paidAt: ctx.now, updatedAt: ctx.now, version: { increment: 1 },
   } });
   await audit(ctx, { action: 'general.pay', entity: 'general_expense', entityId: g.id, memberUserId: g.userId, after: { amountPaise: p.amountPaise, paidOn: p.paidOn, mode: p.mode, reference: p.reference ?? null } });
-  const modeLabel = { bank_transfer: 'bank transfer', upi: 'UPI', cash: 'cash' }[p.mode];
+  const modeLabel = { bank_transfer: 'company account transfer', upi: 'UPI', cash: 'cash', payroll: 'salary (payroll)' }[p.mode];
   await notify(ctx, [g.userId], { type: 'general.paid', title: 'Your expense is reimbursed', body: `${inr(p.amountPaise)} by ${modeLabel}${p.reference ? `, ref ${p.reference}` : ''} for ${g.description}.`, data: { generalExpenseId: g.id } });
   changed(ctx, g, 'pay');
   return u;

@@ -156,7 +156,7 @@ financeGeneralRouter.post('/:id/messages', async (req, res) => {
 });
 
 financeGeneralRouter.post('/:id/payment', async (req, res) => {
-  const b = parse(z.object({ amountPaise: zPaise, paidOn: zDate, mode: z.enum(['bank_transfer', 'upi', 'cash']), reference: z.string().max(120).nullish(), note: z.string().max(500).nullish() }), req.body);
+  const b = parse(z.object({ amountPaise: zPaise, paidOn: zDate, mode: z.enum(['bank_transfer', 'upi', 'cash', 'payroll']), reference: z.string().max(120).nullish(), note: z.string().max(500).nullish() }), req.body);
   await run(req, ctx => gen.payGeneral(ctx, id(req), b));
   res.json(await run(req, ctx => gen.generalView(ctx, id(req), true)));
 });

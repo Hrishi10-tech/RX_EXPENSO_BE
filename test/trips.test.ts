@@ -73,10 +73,16 @@ describe('lifecycle (SRS §4)', () => {
     expect(r.body.members.map((m: { name: string; joinStatus: string }) => `${m.name}:${m.joinStatus}`)).toEqual(['Rohan Das:accepted', 'Sneha Pillai:accepted']);
   });
 
-  it('only invites active colleagues from the department who have signed in (FR-MEM-01)', async () => {
+  it('offers active people from every department, grouped by department, and refuses inactive ones (FR-MEM-01)', async () => {
     const rohan = as(await login('rohan'));
-    const other = await rohan.post(`/trips/${tripId}/invites`, { userIds: [S.U.suresh.id] });
-    expect(other.status).toBe(422);
+    const c = await rohan.get(`/trips/${tripId}/candidates`);
+    expect(c.status).toBe(200);
+    const suresh = c.body.find((x: { name: string }) => x.name === 'Suresh Babu');
+    expect(suresh).toMatchObject({ department: 'Service', sameDepartment: false, selectable: true });
+    expect(c.body.find((x: { name: string }) => x.name === 'Sneha Pillai')).toMatchObject({ department: 'Sales', sameDepartment: true });
+    expect(c.body.find((x: { name: string }) => x.name === 'Nikhil Verma')).toBeUndefined(); // deactivated
+    const inactive = await rohan.post(`/trips/${tripId}/invites`, { userIds: [S.U.nikhil.id] });
+    expect(inactive.status).toBe(422);
   });
 
   it('warns about overlapping locations and accepts a confirmed overlap (FR-LOC-07)', async () => {
