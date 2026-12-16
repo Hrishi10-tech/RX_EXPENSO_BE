@@ -55,14 +55,15 @@ authRouter.post('/me/password', requireAuth, async (req, res) => {
   res.status(204).end();
 });
 
-/** Colleagues the member can invite before the trip exists (M03 to M04, offline creation). */
+/** People the member can add before the trip exists (M03 to M04, offline creation): anyone active, from every department. */
 authRouter.get('/me/colleagues', requireAuth, async (req, res) => {
   const u = me(req);
   const q = String(req.query.q ?? '').trim().toLowerCase();
-  const rows = await db.select({ id: schema.users.id, name: schema.users.name, code: schema.users.employeeCode, first: schema.users.firstMobileLoginAt, designation: schema.users.designation })
-    .from(schema.users).where(and(eq(schema.users.departmentId, u.departmentId!), eq(schema.users.active, true))).orderBy(asc(schema.users.name));
-  res.json(rows.filter(r => r.id !== u.id && (!q || r.name.toLowerCase().includes(q)))
-    .map(r => ({ userId: r.id, name: r.name, employeeCode: r.code, designation: r.designation, signedIn: true, selectable: true })));
+  const rows = await db.select({ id: schema.users.id, name: schema.users.name, code: schema.users.employeeCode, designation: schema.users.designation, departmentId: schema.users.departmentId, department: schema.departments.name })
+    .from(schema.users).leftJoin(schema.departments, eq(schema.departments.id, schema.users.departmentId))
+    .where(eq(schema.users.active, true)).orderBy(asc(schema.departments.name), asc(schema.users.name));
+  res.json(rows.filter(r => r.id !== u.id && (!q || r.name.toLowerCase().includes(q) || (r.department ?? '').toLowerCase().includes(q)))
+    .map(r => ({ userId: r.id, name: r.name, employeeCode: r.code, designation: r.designation, departmentId: r.departmentId, department: r.department ?? 'No department', sameDepartment: r.departmentId === u.departmentId, signedIn: true, selectable: true })));
 });
 
 authRouter.post('/me/device-tokens', requireAuth, async (req, res) => {

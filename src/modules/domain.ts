@@ -49,8 +49,8 @@ export function visibleTo(viewerId: string): SQL {
 }
 export const notDeleted = isNull(expenses.deletedAt);
 
-/** Amount an expense draws from its budget: approved amount if set, never for rejected or company-paid (FR-BUD-02). */
-export const drawSql = sql<number>`case when ${expenses.paidBy} = 'self' and ${expenses.verification} <> 'rejected' then coalesce(${expenses.approvedPaise}, ${expenses.amountPaise}) else 0 end`;
+/** Amount an expense draws from its budget: only office money (the trip's office account) does; own money is paid back separately and company bookings use none. */
+export const drawSql = sql<number>`case when ${expenses.paidBy} = 'office' and ${expenses.verification} <> 'rejected' then coalesce(${expenses.approvedPaise}, ${expenses.amountPaise}) else 0 end`;
 
 export async function activeBudgets(q: Q, tripId: string): Promise<Budget[]> {
   return q.select().from(budgets).where(and(eq(budgets.tripId, tripId), isNull(budgets.removedAt)));
@@ -101,7 +101,7 @@ export async function heldBudgets(q: Q, tripId: string, userId: string) {
 }
 
 export interface ClaimTotals {
-  totalPaise: number; companyPaise: number; selfPaise: number; rejectedPaise: number;
+  totalPaise: number; companyPaise: number; selfPaise: number; officePaise: number; rejectedPaise: number;
   reimbursablePaise: number; paidPaise: number; balancePaise: number;
   count: number; verified: number; query: number; rejected: number; pending: number;
   poolPaise: number; individualPaise: number; unbudgetedPaise: number; missingReceipts: number;
@@ -112,6 +112,7 @@ export async function claimTotals(q: Q, tripId: string, userId: string): Promise
     total: sql<number>`coalesce(sum(${expenses.amountPaise}), 0)`,
     company: sql<number>`coalesce(sum(case when ${expenses.paidBy} = 'company' then ${expenses.amountPaise} else 0 end), 0)`,
     self: sql<number>`coalesce(sum(case when ${expenses.paidBy} = 'self' then ${expenses.amountPaise} else 0 end), 0)`,
+    office: sql<number>`coalesce(sum(case when ${expenses.paidBy} = 'office' then ${expenses.amountPaise} else 0 end), 0)`,
     rejected: sql<number>`coalesce(sum(case when ${expenses.verification} = 'rejected' then ${expenses.amountPaise} else 0 end), 0)`,
     reimbursable: sql<number>`coalesce(sum(case when ${expenses.paidBy} = 'self' and ${expenses.verification} = 'verified' then coalesce(${expenses.approvedPaise}, ${expenses.amountPaise}) else 0 end), 0)`,
     pool: sql<number>`coalesce(sum(case when ${expenses.budgetSource} = 'pool' then ${expenses.amountPaise} else 0 end), 0)`,
@@ -123,14 +124,14 @@ export async function claimTotals(q: Q, tripId: string, userId: string): Promise
     rejectedN: sql<number>`count(*) filter (where ${expenses.verification} = 'rejected')`,
     pending: sql<number>`count(*) filter (where ${expenses.verification} = 'pending')`,
     // The outer column is written out in full: inside the subquery a bare "id" would resolve to the attachment's own id.
-    missing: sql<number>`count(*) filter (where ${expenses.paidBy} = 'self' and not exists (select 1 from attachments a where a.expense_id = "expenses"."id" and a.kind = 'receipt' and a.deleted_at is null and a.status = 'uploaded'))`,
+    missing: sql<number>`count(*) filter (where ${expenses.paidBy} in ('self','office') and not exists (select 1 from attachments a where a.expense_id = "expenses"."id" and a.kind = 'receipt' and a.deleted_at is null and a.status = 'uploaded'))`,
   }).from(expenses).where(and(eq(expenses.tripId, tripId), eq(expenses.userId, userId), notDeleted, eq(expenses.mgrStatus, 'approved')));
   const x = r[0]!;
   const paid = await q.select({ s: sql<number>`coalesce(sum(${payments.amountPaise}), 0)` }).from(payments)
     .where(and(eq(payments.tripId, tripId), eq(payments.memberUserId, userId)));
   const paidPaise = Number(paid[0]?.s ?? 0);
   return {
-    totalPaise: x.total, companyPaise: x.company, selfPaise: x.self, rejectedPaise: x.rejected,
+    totalPaise: x.total, companyPaise: x.company, selfPaise: x.self, officePaise: x.office, rejectedPaise: x.rejected,
     reimbursablePaise: x.reimbursable, paidPaise, balancePaise: x.reimbursable - paidPaise,
     count: x.count, verified: x.verified, query: x.query, rejected: x.rejectedN, pending: x.pending,
     poolPaise: x.pool, individualPaise: x.individual, unbudgetedPaise: x.unbudgeted, missingReceipts: x.missing,

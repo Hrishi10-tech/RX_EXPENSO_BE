@@ -5,7 +5,7 @@
 import ExcelJS from 'exceljs';
 import { istDate } from '../../lib/time.js';
 import {
-  CATEGORY_LABEL, CLAIM_LABEL, DOC_LABEL, FLAG_LABEL, MODE_LABEL, PAY_MODE_LABEL, SCOPE_LABEL, SOURCE_LABEL, VERIFY_LABEL,
+  CATEGORY_LABEL, CLAIM_LABEL, DOC_LABEL, FLAG_LABEL, MODE_LABEL, PAID_FROM_LABEL, PAY_MODE_LABEL, SCOPE_LABEL, SOURCE_LABEL, VERIFY_LABEL,
   statedIndividuals, type ExportData, type ExpenseItem, type MemberData,
 } from './data.js';
 
@@ -105,7 +105,7 @@ const EXPENSE_COLS = (maxFiles: number, withMember: boolean): ColDef[] => [
   { header: 'Expense for', key: 'description', width: 32 },
   { header: 'Amount', key: 'amount', width: 13, fmt: INR },
   { header: 'Payment mode', key: 'mode', width: 13 },
-  { header: 'Paid by', key: 'paidBy', width: 10 },
+  { header: 'Paid from', key: 'paidBy', width: 22 },
   { header: 'Budget source', key: 'source', width: 13 },
   { header: 'Verification', key: 'verification', width: 12 },
   { header: 'Approved amount', key: 'approved', width: 14, fmt: INR },
@@ -124,12 +124,12 @@ function expenseRow(m: MemberData, it: ExpenseItem) {
   const e = it.e;
   const row: Record<string, unknown> = {
     member: m.name, code: m.code, location: it.location?.city ?? '', when: ist(e.spentAt), category: CATEGORY_LABEL[e.category] ?? e.category,
-    description: e.description, amount: rs(e.amountPaise), mode: MODE_LABEL[e.paymentMode], paidBy: e.paidBy === 'self' ? 'Self' : 'Company',
+    description: e.description, amount: rs(e.amountPaise), mode: MODE_LABEL[e.paymentMode], paidBy: PAID_FROM_LABEL[e.paidBy] + (e.paidBy === 'self' && e.ownReason ? ` (${e.ownReason})` : ''),
     source: e.budgetSource ? SOURCE_LABEL[e.budgetSource] : '', verification: VERIFY_LABEL[e.verification],
     approved: e.verification === 'verified' ? (e.paidBy === 'self' ? rs(e.approvedPaise ?? e.amountPaise) : 0) : e.verification === 'rejected' ? 0 : null,
     approvalReason: e.approvalReason ?? '', financeRemark: e.financeRemark ?? '', remarks: e.remarks ?? '',
     flags: e.flags.map(f => FLAG_LABEL[f] ?? f).join(', '),
-    receiptState: !it.files.length ? (e.paidBy === 'self' ? 'Receipt not received' : 'None (company-paid)') : it.files.every(f => f.received) ? `${it.files.length} received` : `${it.files.filter(f => !f.received).length} not received`,
+    receiptState: !it.files.length ? (e.paidBy !== 'company' ? 'Receipt not received' : 'None (booked by office)') : it.files.every(f => f.received) ? `${it.files.length} received` : `${it.files.filter(f => !f.received).length} not received`,
     deviceTime: ist(e.deviceTime), receivedAt: ist(e.receivedAt), id: e.id,
   };
   it.files.forEach((f, i) => { row[`file${i + 1}`] = f.received ? f.name : `${f.name} (not received)`; });

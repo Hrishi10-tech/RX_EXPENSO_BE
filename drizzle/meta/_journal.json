@@ -36,6 +36,13 @@
       "when": 1796400000000,
       "tag": "0004_manager_approval",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797300000000,
+      "tag": "0005_office_money",
+      "breakpoints": true
     }
   ]
 }

@@ -22,8 +22,9 @@ export async function managesUser(actor: Pick<Actor, 'id' | 'isAdmin' | 'tier'>,
   if (!actor.id || actor.id === ownerId) return false;
   if (actor.isAdmin) return true;
   if (actor.tier !== 'manager') return false;
-  const o = (await q.select({ m: users.managerId }).from(users).where(eq(users.id, ownerId)))[0];
-  return o?.m === actor.id;
+  const o = (await q.select({ m: users.managerId, tier: users.tier }).from(users).where(eq(users.id, ownerId)))[0];
+  // A manager's own expenses are approved by a Super admin, never by another manager.
+  return o?.m === actor.id && o.tier === 'staff';
 }
 
 /** First state of a new expense, and who is told. */
@@ -31,7 +32,7 @@ export async function startApproval(ctx: Ctx, what: { kind: Kind; id: string; re
   const uid = ctx.actor.id!;
   if (ctx.actor.isAdmin) return { mgrStatus: 'approved' as const };
   const owner = (await ctx.tx.select({ m: users.managerId }).from(users).where(eq(users.id, uid)))[0];
-  const mgr = owner?.m ? (await ctx.tx.select().from(users).where(and(eq(users.id, owner.m), eq(users.active, true))))[0] : undefined;
+  const mgr = owner?.m && ctx.actor.tier === 'staff' ? (await ctx.tx.select().from(users).where(and(eq(users.id, owner.m), eq(users.active, true))))[0] : undefined;
   const to = mgr ? [mgr.id] : (await ctx.tx.select({ id: users.id }).from(users).where(and(eq(users.isAdmin, true), eq(users.active, true)))).map(x => x.id);
   await notify(ctx, to, {
     type: 'approval.requested', title: `${first(ctx.actor.name)} sent an expense for approval`,
@@ -50,7 +51,7 @@ async function toFinance(ctx: Ctx, kind: Kind, id: string, who: { name: string; 
 
 export async function listApprovals(ctx: Ctx, status: 'awaiting' | 'done') {
   const a = ctx.actor;
-  const scope = a.isAdmin ? sql`true` : sql`${users.managerId} = ${a.id}`;
+  const scope = a.isAdmin ? sql`true` : sql`${users.managerId} = ${a.id} and ${users.tier} = 'staff'`;
   const tripRows = await ctx.tx.select({ e: expenses, u: users, t: trips }).from(expenses).innerJoin(users, eq(users.id, expenses.userId)).innerJoin(trips, eq(trips.id, expenses.tripId))
     .where(and(isNull(expenses.deletedAt), scope, sql`${users.id} <> ${a.id}`, status === 'awaiting' ? eq(expenses.mgrStatus, 'awaiting') : inArray(expenses.mgrStatus, ['approved', 'rejected', 'query'])))
     .orderBy(desc(expenses.createdAt)).limit(100);
@@ -74,7 +75,7 @@ export async function listApprovals(ctx: Ctx, status: 'awaiting' | 'done') {
 export async function awaitingCount(ctx: Ctx) {
   const a = ctx.actor;
   if (!a.isAdmin && a.tier !== 'manager') return 0;
-  const scope = a.isAdmin ? sql`true` : sql`u.manager_id = ${a.id}`;
+  const scope = a.isAdmin ? sql`true` : sql`u.manager_id = ${a.id} and u.tier = 'staff'`;
   const r = await ctx.tx.execute(sql`select
     (select count(*) from expenses e join users u on u.id = e.user_id where e.mgr_status = 'awaiting' and e.deleted_at is null and u.id <> ${a.id} and ${scope}) +
     (select count(*) from general_expenses g join users u on u.id = g.user_id where g.mgr_status = 'awaiting' and g.deleted_at is null and u.id <> ${a.id} and ${scope}) n`);

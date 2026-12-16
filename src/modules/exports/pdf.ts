@@ -298,13 +298,15 @@ export async function buildStatementPdf(d: ExportData, who: MemberData | null, p
         const e = it.e;
         const desc = e.description + (e.remarks ? `\nRemarks: ${e.remarks}` : '');
         const meta = e.paidBy === 'self'
-          ? [MODE_LABEL[e.paymentMode], 'Paid by self', e.budgetSource ? SOURCE_LABEL[e.budgetSource] : 'Unbudgeted'].join(' · ')
-          : 'Paid by the company · not reimbursed, draws no budget';
+          ? [MODE_LABEL[e.paymentMode], 'Own money · to be paid back', e.ownReason ? `Reason: ${e.ownReason}` : ''].filter(Boolean).join(' · ')
+          : e.paidBy === 'office'
+            ? [MODE_LABEL[e.paymentMode], 'Office money', e.budgetSource ? SOURCE_LABEL[e.budgetSource] : 'Unbudgeted'].join(' · ')
+            : 'Booked by the office · not reimbursed, draws no budget';
         const flags = e.flags.map(f => FLAG_LABEL[f] ?? f).join(' · ');
         const fileText = it.files.length
           ? it.files.map(f => f.received ? f.name : `${f.name} (not received)`).join('\n')
-          : e.paidBy === 'self' ? 'Receipt not received' : 'No receipt attached (company-paid)';
-        const noneReceived = e.paidBy === 'self' && !it.files.some(f => f.received);
+          : e.paidBy !== 'company' ? 'Receipt not received' : 'No receipt attached (booked by office)';
+        const noneReceived = e.paidBy !== 'company' && !it.files.some(f => f.received);
         const dW = cols[2].w - 8;
         const hDesc = w.height(desc, dW, { size: 8 }) + w.height(meta, dW, { size: 6.8 }) + (flags ? w.height(flags, dW, { size: 6.8 }) : 0);
         const hFiles = w.height(fileText, W - cols[0].w - 8, { font: 'M', size: 6.2 });
@@ -319,7 +321,7 @@ export async function buildStatementPdf(d: ExportData, who: MemberData | null, p
         yy += w.text(meta, colX[2] + 4, yy, dW, { size: 6.8, color: C.ink2 });
         if (flags) w.text(flags, colX[2] + 4, yy, dW, { size: 6.8, color: C.warn, font: 'S' });
         w.text(inr(e.amountPaise, true), colX[3] + 4, y0, cols[3].w - 8, { font: 'S', size: 8, align: 'right' });
-        const approved = e.paidBy === 'company' ? '–' : e.verification === 'verified' ? inr(e.approvedPaise ?? e.amountPaise, true) : e.verification === 'rejected' ? inr(0, true) : '–';
+        const approved = e.paidBy !== 'self' ? '–' : e.verification === 'verified' ? inr(e.approvedPaise ?? e.amountPaise, true) : e.verification === 'rejected' ? inr(0, true) : '–';
         const lowered = e.verification === 'verified' && e.approvedPaise != null && e.approvedPaise !== e.amountPaise;
         w.text(approved, colX[4] + 4, y0, cols[4].w - 8, { size: 7.6, align: 'right', color: lowered ? C.accentText : e.verification === 'rejected' ? C.bad : C.ink, font: lowered ? 'S' : 'R' });
         w.text(VERIFY_LABEL[e.verification], colX[5] + 4, y0, cols[5].w - 8, { font: 'S', size: 7.6, color: VERIFY_COLOR[e.verification] });

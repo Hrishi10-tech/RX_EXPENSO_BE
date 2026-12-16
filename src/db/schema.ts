@@ -28,7 +28,7 @@ export const categoryEnum = pgEnum('expense_category', [
   'event_fee', 'printing', 'courier', 'internet_phone', 'visa_passport', 'other',
 ]);
 export const paymentModeEnum = pgEnum('payment_mode', ['upi', 'cash', 'card', 'company']);
-export const paidByEnum = pgEnum('paid_by', ['self', 'company']);
+export const paidByEnum = pgEnum('paid_by', ['self', 'company', 'office']);
 export const budgetSourceEnum = pgEnum('budget_source', ['pool', 'individual', 'unbudgeted']);
 export const verificationEnum = pgEnum('verification', ['pending', 'verified', 'query', 'rejected']);
 export const budgetTypeEnum = pgEnum('budget_type', ['pool', 'individual']);
@@ -36,7 +36,7 @@ export const attachmentKindEnum = pgEnum('attachment_kind', ['receipt', 'documen
 export const docTypeEnum = pgEnum('doc_type', ['payment_proof', 'invoice', 'approval_note', 'bank_statement', 'other']);
 export const docScopeEnum = pgEnum('doc_scope', ['trip', 'claim', 'expense']);
 export const uploadStatusEnum = pgEnum('upload_status', ['pending', 'uploaded']);
-export const reimbursementModeEnum = pgEnum('reimbursement_mode', ['bank_transfer', 'upi', 'cash']);
+export const reimbursementModeEnum = pgEnum('reimbursement_mode', ['bank_transfer', 'upi', 'cash', 'payroll']);
 export const exportScopeEnum = pgEnum('export_scope', ['trip', 'member', 'each', 'trip_and_each']);
 export const exportStatusEnum = pgEnum('export_status', ['queued', 'building', 'ready', 'failed']);
 export const messageKindEnum = pgEnum('message_kind', ['query', 'reply', 'reject', 'note', 'dispute']);
@@ -257,7 +257,8 @@ export const expenses = pgTable('expenses', {
   description: text('description').notNull(),
   amountPaise: paise('amount_paise').notNull(),
   paymentMode: paymentModeEnum('payment_mode').notNull(),
-  paidBy: paidByEnum('paid_by').notNull(),
+  paidBy: paidByEnum('paid_by').notNull(), // office: the trip's office account (uses the budget); self: own money (paid back, no budget); company: booked by the office
+  ownReason: text('own_reason'), // why own money was used instead of the office account
   budgetSource: budgetSourceEnum('budget_source'), // null for company-paid
   needsBudgetChoice: boolean('needs_budget_choice').notNull().default(false),
   remarks: text('remarks'),

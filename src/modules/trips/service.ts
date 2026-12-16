@@ -16,7 +16,7 @@ import {
   otherAccepted, recomputeClaim, tripIsLive, type Member, type Trip,
 } from '../domain.js';
 
-const { trips, tripMembers, locations, expenses, users } = schema;
+const { trips, tripMembers, locations, expenses, users, departments } = schema;
 
 export const PURPOSES = ['client_meeting', 'conference', 'training', 'audit', 'installation', 'other'] as const;
 export const PURPOSE_LABEL: Record<string, string> = {
@@ -167,18 +167,23 @@ export async function cancelTrip(ctx: Ctx, tripId: string, reason?: string | nul
   ctx.after.push(() => tripChanged(tripId, 'cancelled'));
 }
 
-/** FR-MEM-01: active colleagues of the trip's department who have signed in to the app at least once. */
+/** FR-MEM-01: anyone active in the company can be added, whatever their department; the app groups them by department. */
 export async function candidates(ctx: Ctx, tripId: string, q?: string) {
   const trip = await getTrip(ctx.tx, tripId);
   const ms = await getMembers(ctx.tx, tripId);
-  const rows = await ctx.tx.select({ id: users.id, name: users.name, code: users.employeeCode, first: users.firstMobileLoginAt }).from(users)
-    .where(and(eq(users.departmentId, trip.departmentId), eq(users.active, true)))
-    .orderBy(users.name);
+  const rows = await ctx.tx.select({ id: users.id, name: users.name, code: users.employeeCode, departmentId: users.departmentId, department: departments.name }).from(users)
+    .leftJoin(departments, eq(departments.id, users.departmentId))
+    .where(eq(users.active, true))
+    .orderBy(departments.name, users.name);
   const byUser = new Map(ms.map(m => [m.userId, m]));
   const needle = q?.trim().toLowerCase();
-  return rows.filter(r => r.id !== trip.ownerId && (!needle || r.name.toLowerCase().includes(needle))).map(r => {
+  return rows.filter(r => r.id !== trip.ownerId && (!needle || r.name.toLowerCase().includes(needle) || (r.department ?? '').toLowerCase().includes(needle))).map(r => {
     const m = byUser.get(r.id);
-    return { userId: r.id, name: r.name, employeeCode: r.code, signedIn: true, status: m ? m.joinStatus : null, selectable: (!m || ['declined', 'withdrawn', 'expired'].includes(m.joinStatus)) };
+    return {
+      userId: r.id, name: r.name, employeeCode: r.code, departmentId: r.departmentId, department: r.department ?? 'No department',
+      sameDepartment: r.departmentId === trip.departmentId, signedIn: true, status: m ? m.joinStatus : null,
+      selectable: (!m || ['declined', 'withdrawn', 'expired'].includes(m.joinStatus)),
+    };
   });
 }
 
@@ -192,9 +197,9 @@ export async function invite(ctx: Ctx, tripId: string, userIds: string[]) {
   const people = await ctx.tx.select().from(users).where(inArray(users.id, ids));
   const bad = ids.filter(id => {
     const u = people.find(p => p.id === id);
-    return !u || !u.active || u.departmentId !== trip.departmentId;
+    return !u || !u.active;
   });
-  if (bad.length) throw unprocessable('not_invitable', 'Only active colleagues from the trip’s department can be added.', { userIds: bad });
+  if (bad.length) throw unprocessable('not_invitable', 'Only active people can be added.', { userIds: bad });
   const existing = await getMembers(ctx.tx, tripId);
   const invited: string[] = [];
   for (const id of ids) {
