@@ -36,7 +36,7 @@ const zGeneral = z.object({
   attachments: z.array(zFileMeta).max(gen.MAX_GENERAL_FILES).default([]), confirmDuplicate: z.boolean().optional(),
 });
 const zGeneralCreate = zGeneral.superRefine((v, ctx) => {
-  if (!v.attachments.length) ctx.addIssue({ code: 'custom', path: ['attachments'], message: 'Attach at least one receipt.' });
+  if (v.paymentMode !== 'cash' && !v.attachments.length) ctx.addIssue({ code: 'custom', path: ['attachments'], message: 'Attach at least one receipt.' });
 });
 
 /* ======================= member (mobile app) ======================= */

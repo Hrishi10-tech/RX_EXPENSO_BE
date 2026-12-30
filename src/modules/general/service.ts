@@ -101,7 +101,7 @@ export async function createGeneral(ctx: Ctx, input: GeneralInput) {
     const dup = await ctx.tx.generalExpense.findUnique({ where: { userId_clientId: { userId: uid, clientId: input.clientId } } });
     if (dup) return { expense: dup, uploads: await uploadsFor(ctx, dup.id), idempotent: true };
   }
-  validate(input, ctx.now, true);
+  validate(input, ctx.now, input.paymentMode !== 'cash');
 
   if (!input.confirmDuplicate) {
     const day = istDate(input.spentAt);
@@ -209,7 +209,7 @@ export async function deleteFile(ctx: Ctx, fileId: string) {
   if (f.messageId) throw forbidden('Files sent with a reply stay with the conversation.');
   const g = await ownForChange(ctx, f.generalExpenseId);
   const n = await ctx.tx.generalExpenseFile.count({ where: { generalExpenseId: g.id, messageId: null, deletedAt: null } });
-  if (n <= 1) throw conflict('last_receipt', 'An expense needs at least one receipt. Add another before deleting this one.');
+  if (g.paymentMode !== 'cash' && n <= 1) throw conflict('last_receipt', 'An expense needs at least one receipt. Add another before deleting this one.');
   await ctx.tx.generalExpenseFile.update({ where: { id: f.id }, data: { deletedAt: ctx.now } });
   await ctx.tx.generalExpense.update({ where: { id: g.id }, data: { updatedAt: ctx.now, version: { increment: 1 } } });
   await audit(ctx, { action: 'general.file_delete', entity: 'general_expense', entityId: g.id, memberUserId: g.userId, meta: { fileId: f.id } });
@@ -364,7 +364,7 @@ export async function verifyGeneral(ctx: Ctx, id: string, version: number, appro
   const g = await forDecision(ctx, id, version);
   const fs = await ctx.tx.generalExpenseFile.findMany({ where: { generalExpenseId: g.id, messageId: null, deletedAt: null } });
   if (fs.some(f => f.status !== 'uploaded')) throw conflict('receipt_pending', 'A receipt is still on the member’s phone. Query or reject instead, or wait for it.');
-  if (!fs.length) throw conflict('receipt_missing', 'This expense has no receipt.');
+  if (!fs.length && g.paymentMode !== 'cash') throw conflict('receipt_missing', 'This expense has no receipt.');
   let approved: number | null = null;
   if (approvedPaise != null && approvedPaise !== g.amountPaise) {
     if (approvedPaise <= 0 || approvedPaise > g.amountPaise) throw badRequest('validation', 'The approved amount must be between ₹0.01 and the amount claimed.', [{ field: 'approvedPaise', message: 'Out of range.' }]);

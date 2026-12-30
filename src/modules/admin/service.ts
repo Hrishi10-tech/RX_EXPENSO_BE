@@ -27,8 +27,9 @@ type Tier = 'staff' | 'manager' | 'admin' | 'super_admin';
  */
 const isAdminTier = (t: Tier) => t === 'admin' || t === 'super_admin';
 
-/** Staff report to a manager of the same department; nobody else has a boss. */
-async function checkBoss(ctx: Ctx, tier: Tier, departmentId: string, managerId: string | null | undefined) {
+/** Staff report to a manager of the same department; nobody else has a boss. Finance people have none either: their own expenses go to the Super admin. */
+async function checkBoss(ctx: Ctx, tier: Tier, departmentId: string, managerId: string | null | undefined, isFinance = false) {
+  if (isFinance) return null;
   if (!managerId) {
     if (tier === 'staff') throw badRequest('validation', 'Pick the reporting manager for this staff member.', [{ field: 'managerId', message: 'Pick a reporting manager.' }]);
     return null;
@@ -98,7 +99,7 @@ export async function createUser(ctx: Ctx, input: UserInput) {
   if (!dept) throw badRequest('validation', 'Pick a department.', [{ field: 'departmentId', message: 'Unknown department.' }]);
   const u = await ctx.tx.user.create({ data: {
     name: input.name.trim(), email: input.email.trim().toLowerCase(), employeeCode: input.employeeCode.trim(), phone: input.phone?.trim() || null, designation: input.designation?.trim() || null,
-    departmentId: input.departmentId, isFinance: !!input.isFinance, isAdmin: isAdminTier(tier), tier, managerId: await checkBoss(ctx, tier, input.departmentId, input.managerId),
+    departmentId: input.departmentId, isFinance: !!input.isFinance, isAdmin: isAdminTier(tier), tier, managerId: await checkBoss(ctx, tier, input.departmentId, input.managerId, !!input.isFinance),
     passwordHash: input.password ? await hashPassword(input.password) : null, createdAt: ctx.now, updatedAt: ctx.now,
   } });
   await audit(ctx, { action: 'user.create', entity: 'user', entityId: u.id, after: safe(u) });
@@ -113,15 +114,16 @@ export async function updateUser(ctx: Ctx, id: string, patch: Partial<UserInput>
   const tier: Tier = patch.tier ?? u.tier;
   const deptId = patch.departmentId ?? u.departmentId;
   // A boss from another department, or one who is no longer senior enough, is dropped when the person moves or changes level.
-  const keepBoss = patch.managerId === undefined && deptId === u.departmentId && tier === u.tier;
-  const managerId = keepBoss ? u.managerId : await checkBoss(ctx, tier, deptId, patch.managerId ?? null);
+  if (patch.isFinance === false && u.isFinance && u.active) await keepTwoFinance(ctx, id);
+  const finance = patch.isFinance ?? u.isFinance;
+  const keepBoss = patch.managerId === undefined && deptId === u.departmentId && tier === u.tier && finance === u.isFinance;
+  const managerId = finance ? null : keepBoss ? u.managerId : await checkBoss(ctx, tier, deptId, patch.managerId ?? null);
   if (patch.email || patch.employeeCode) await checkUnique(ctx, patch.email ?? u.email, patch.employeeCode ?? u.employeeCode, id);
   if (patch.departmentId) {
     const dept = await ctx.tx.department.findFirst({ where: { id: patch.departmentId, archivedAt: null } });
     if (!dept) throw badRequest('validation', 'Pick a department.', [{ field: 'departmentId', message: 'Unknown department.' }]);
   }
   if (id === ctx.actor.id && u.isAdmin && !isAdminTier(tier)) throw conflict('self_admin', 'You cannot remove your own administrator role.');
-  if (patch.isFinance === false && u.isFinance && u.active) await keepTwoFinance(ctx, id);
   const next = {
     name: patch.name?.trim() ?? u.name, email: patch.email?.trim().toLowerCase() ?? u.email, employeeCode: patch.employeeCode?.trim() ?? u.employeeCode,
     phone: patch.phone === undefined ? u.phone : patch.phone?.trim() || null, departmentId: patch.departmentId ?? u.departmentId,

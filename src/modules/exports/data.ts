@@ -236,7 +236,7 @@ export async function loadWith(q: Q, tripId: string, o: LoadOptions): Promise<Ex
   else if (unverified.length > 1) reasons.push(`${unverified.length} claims aren’t verified yet: ${unverified.map(u => u.name).join(', ')}.`);
 
   const missing = members.flatMap(m => m.expenses
-    .filter(it => it.e.paidBy !== 'company' && !it.files.some(f => f.received))
+    .filter(it => it.e.paidBy !== 'company' && it.e.paymentMode !== 'cash' && !it.files.some(f => f.received))
     .map(it => ({ expenseId: it.e.id, userId: m.userId, memberName: m.name, description: it.e.description, spentAt: it.e.spentAt, amountPaise: it.e.amountPaise, category: it.e.category })));
 
   return {

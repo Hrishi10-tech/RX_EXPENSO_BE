@@ -39,6 +39,24 @@ export async function startApproval(ctx: Ctx, what: { kind: Kind; id: string; re
   return { mgrStatus: 'awaiting' as const };
 }
 
+/**
+ * After a decision the approver's Alerts say so: the "sent an expense for approval" alerts for this expense are
+ * marked read (for every approver who got one) and the decider gets a line confirming what they did.
+ */
+async function closeRequest(ctx: Ctx, expenseId: string, status: MgrStatus) {
+  const asked = await ctx.tx.notification.updateManyAndReturn({
+    where: { type: 'approval.requested', readAt: null, data: { path: ['expenseId'], equals: expenseId } },
+    data: { readAt: ctx.now }, select: { title: true, body: true },
+  });
+  const req = asked[0];
+  const who = req?.title.split(' sent ')[0] ?? 'their';
+  const verb = status === 'approved' ? 'approved' : status === 'query' ? 'sent back' : 'did not approve';
+  await notify(ctx, [ctx.actor.id!], {
+    type: `approval.${status}`, title: `You ${verb} ${who === 'their' ? 'an' : `${who}’s`} expense`,
+    body: req?.body ?? '', data: { expenseId },
+  });
+}
+
 /** After approval the expense goes into the finance queue. */
 async function toFinance(ctx: Ctx, kind: Kind, id: string, who: { name: string; userId: string }, ref: string, amountPaise: number, description: string) {
   await notifyFinance(ctx, kind === 'general'
@@ -111,6 +129,7 @@ export async function decide(ctx: Ctx, kind: Kind, id: string, decision: 'approv
     await notify(ctx, [g.userId], { type: `general.manager_${decision}`, title: `${first(ctx.actor.name)} ${lines[status]} your expense`, body: `${g.description} · ${inr(g.amountPaise)}${patch.mgrRemark ? `: ${patch.mgrRemark}` : ''}`, data: { expenseId: id } });
     if (status === 'approved') await toFinance(ctx, 'general', id, { name: who.name, userId: who.id }, g.ref, g.amountPaise, g.description);
   }
+  await closeRequest(ctx, id, status);
   return { id, kind, mgrStatus: status };
 }
 

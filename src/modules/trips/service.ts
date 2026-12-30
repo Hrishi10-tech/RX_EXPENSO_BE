@@ -68,6 +68,11 @@ export async function createTrip(ctx: Ctx, input: TripInput) {
   await audit(ctx, { action: 'trip.create', entity: 'trip', entityId: trip.id, tripId: trip.id, after: trip, meta: { enteredAfterStart } });
   if (enteredAfterStart) await audit(ctx, { action: 'member.start', entity: 'member', tripId: trip.id, memberUserId: me.id, meta: { method: 'manual', enteredAfterStart: true, at: input.scheduledStart } });
   if (input.inviteeIds?.length) await invite(ctx, trip.id, input.inviteeIds);
+  // The new trip shows in Alerts: for the owner as a record, for their reporting manager to follow.
+  const when = `${istLabel(trip.scheduledStart)} to ${istLabel(trip.tentativeEnd)} · ${trip.primaryCity}`;
+  await notify(ctx, [me.id], { type: 'trip.created', tripId: trip.id, title: `Trip created: ${trip.name}`, body: `${trip.ref} · ${when}`, data: { tripId: trip.id } });
+  const mgr = (await ctx.tx.user.findUnique({ where: { id: me.id }, select: { managerId: true } }))?.managerId;
+  if (mgr && mgr !== me.id) await notify(ctx, [mgr], { type: 'trip.created_team', tripId: trip.id, title: `${firstName(me.name)} created ${trip.name}`, body: `${trip.ref} · ${when}`, data: { tripId: trip.id } });
   ctx.after.push(() => tripChanged(trip.id, 'created'));
   return trip;
 }

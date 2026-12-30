@@ -48,7 +48,9 @@ export async function issueTokens(u: UserRow, client: Client, deviceLabel: strin
 export async function profile(u: UserRow) {
   const dept = await db.department.findUnique({ where: { id: u.departmentId } });
   const settings = await db.userSettings.findUnique({ where: { userId: u.id } });
+  const mgr = u.managerId ? await db.user.findUnique({ where: { id: u.managerId }, select: { id: true, name: true, email: true, designation: true } }) : null;
   return {
+    manager: mgr ? { id: mgr.id, name: mgr.name, email: mgr.email, designation: mgr.designation } : null,
     id: u.id, name: u.name, email: u.email, phone: u.phone, employeeCode: u.employeeCode, designation: u.designation, departmentId: u.departmentId, departmentName: dept?.name ?? '',
     roles: ['employee', ...(u.isFinance ? ['finance'] : []), ...(u.isAdmin ? ['admin'] : [])], isFinance: u.isFinance, isAdmin: u.isAdmin, tier: u.tier,
     settings: { dailyDigest: settings?.dailyDigest ?? false, theme: settings?.theme ?? 'system', notificationPrefs: settings?.notificationPrefs ?? {} },

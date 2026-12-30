@@ -130,7 +130,7 @@ export async function claimTotals(q: Q, tripId: string, userId: string): Promise
     count(*) filter (where e.verification = 'query') query,
     count(*) filter (where e.verification = 'rejected') "rejectedN",
     count(*) filter (where e.verification = 'pending') pending,
-    count(*) filter (where e.paid_by in ('self','office') and not exists (select 1 from attachments a where a.expense_id = e.id and a.kind = 'receipt' and a.deleted_at is null and a.status = 'uploaded')) missing
+    count(*) filter (where e.paid_by in ('self','office') and e.payment_mode <> 'cash' and not exists (select 1 from attachments a where a.expense_id = e.id and a.kind = 'receipt' and a.deleted_at is null and a.status = 'uploaded')) missing
     from expenses e
     where e.trip_id = ${tripId}::uuid and e.user_id = ${userId}::uuid and e.deleted_at is null and e.mgr_status = 'approved'`))!;
   const paid = await one<{ s: number }>(q, Prisma.sql`select coalesce(sum(amount_paise), 0) s from payments where trip_id = ${tripId}::uuid and member_user_id = ${userId}::uuid`);

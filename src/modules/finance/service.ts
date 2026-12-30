@@ -232,7 +232,7 @@ export async function verifyExpense(ctx: Ctx, expenseId: string, version: number
   const { e } = await expenseForDecision(ctx, expenseId, version);
   const files = await ctx.tx.attachment.findMany({ where: { expenseId: e.id, kind: 'receipt', deletedAt: null } });
   if (files.some(f => f.status !== 'uploaded')) throw conflict('receipt_pending', 'A receipt is still on the member’s phone. Remind them, or query or reject instead.');
-  if (e.paidBy !== 'company' && files.length === 0) throw conflict('receipt_missing', 'This expense has no receipt.');
+  if (e.paidBy !== 'company' && e.paymentMode !== 'cash' && files.length === 0) throw conflict('receipt_missing', 'This expense has no receipt.');
   let approved: number | null = null;
   if (approvedPaise != null && approvedPaise !== e.amountPaise) {
     if (approvedPaise <= 0 || approvedPaise > e.amountPaise) throw badRequest('validation', 'The approved amount must be between ₹0.01 and the amount claimed.', [{ field: 'approvedPaise', message: 'Out of range.' }]);
