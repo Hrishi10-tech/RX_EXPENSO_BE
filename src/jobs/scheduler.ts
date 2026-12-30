@@ -16,6 +16,7 @@ import { inr } from '../lib/money.js';
 import { hours, humanDuration, istDate, istLabel, istTime } from '../lib/time.js';
 import { getMembers } from '../modules/domain.js';
 import { claimsQueue, tripList } from '../modules/finance/views.js';
+import { dailyCleanup } from './cleanup.js';
 
 const { trips, tripMembers, users, userSettings } = schema;
 
@@ -141,6 +142,10 @@ export function startScheduler(intervalSeconds: number) {
       const r = await runScheduledWork();
       if ('autoStarted' in r && (r.autoStarted || r.extended || r.reminded || r.invitesReminded || r.digests)) log.info(r, 'scheduler tick');
     } catch (e) { log.error({ err: e }, 'scheduler tick failed'); }
+    try {
+      const c = await dailyCleanup();
+      if (c) log.info(c, 'nightly cleanup');
+    } catch (e) { log.error({ err: e }, 'nightly cleanup failed'); }
   };
   void tick();
   timer = setInterval(tick, intervalSeconds * 1000);

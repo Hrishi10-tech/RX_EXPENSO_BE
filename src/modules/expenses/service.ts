@@ -98,7 +98,7 @@ export async function createExpense(ctx: Ctx, tripId: string, input: ExpenseInpu
 
   const errs: Array<{ field: string; message: string }> = [];
   if (!input.description.trim()) errs.push({ field: 'description', message: 'Say what the expense was for.' });
-  if (input.paidBy !== 'company' && input.attachments.length === 0) errs.push({ field: 'attachments', message: 'Attach at least one receipt.' });
+  if (input.paidBy !== 'company' && input.paymentMode !== 'cash' && input.attachments.length === 0) errs.push({ field: 'attachments', message: 'Attach at least one receipt.' });
   if (input.attachments.length > MAX_ATTACHMENTS) errs.push({ field: 'attachments', message: `Up to ${MAX_ATTACHMENTS} files per expense.` });
   if (input.paymentMode === 'company' && input.paidBy !== 'company') errs.push({ field: 'paidBy', message: 'Company-paid expenses are paid by the company.' });
   if (input.spentAt.getTime() > ctx.now.getTime() + minutes(5)) errs.push({ field: 'spentAt', message: 'The date and time cannot be in the future.' });
@@ -196,7 +196,7 @@ export async function updateExpense(ctx: Ctx, expenseId: string, patch: ExpenseP
     next.budgetSource = await resolveSource(ctx, e.tripId, e.userId, paidBy, patch.budgetSource ?? (e.budgetSource === 'unbudgeted' ? null : e.budgetSource));
     next.needsBudgetChoice = false;
   }
-  if (paidBy === 'self') {
+  if (paidBy === 'self' && mode !== 'cash') {
     const n = await ctx.tx.select({ c: sql<number>`count(*)` }).from(attachments).where(and(eq(attachments.expenseId, e.id), isNull(attachments.deletedAt)));
     if (Number(n[0].c) === 0) throw badRequest('validation', 'Attach at least one receipt for a self-paid expense.', [{ field: 'attachments', message: 'Receipt required.' }]);
   }
@@ -297,7 +297,7 @@ export async function deleteAttachment(ctx: Ctx, attachmentId: string) {
   if (a.kind !== 'receipt' || !a.expenseId) throw forbidden('Finance documents are removed in the web app.');
   const { e } = await ownExpenseForChange(ctx, a.expenseId, 'attach');
   const n = await ctx.tx.select({ c: sql<number>`count(*)` }).from(attachments).where(and(eq(attachments.expenseId, e.id), eq(attachments.kind, 'receipt'), isNull(attachments.deletedAt)));
-  if (e.paidBy !== 'company' && Number(n[0].c) <= 1) throw conflict('last_receipt', 'An expense needs at least one receipt. Add another before deleting this one.');
+  if (e.paidBy !== 'company' && e.paymentMode !== 'cash' && Number(n[0].c) <= 1) throw conflict('last_receipt', 'An expense needs at least one receipt. Add another before deleting this one.');
   await ctx.tx.update(attachments).set({ deletedAt: ctx.now, deletedBy: ctx.actor.id }).where(eq(attachments.id, a.id));
   await ctx.tx.update(expenses).set({ updatedAt: ctx.now, version: sql`${expenses.version} + 1` }).where(eq(expenses.id, e.id));
   await audit(ctx, { action: 'attachment.delete', entity: 'attachment', entityId: a.id, tripId: a.tripId, memberUserId: a.memberUserId, meta: { expenseId: e.id } });

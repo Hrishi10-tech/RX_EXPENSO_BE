@@ -31,6 +31,21 @@ describe('logging an expense (SRS §5, §6.2)', () => {
     expect(fields).toEqual(['attachments', 'description', 'paidBy'].sort());
   });
 
+  it('lets a cash expense be saved, edited and verified without a receipt', async () => {
+    const karthik = as(await login('karthik'));
+    const r = await karthik.post(`/trips/${S.T.mt}/expenses`, { spentAt: minutesAgo(8), category: 'cab', description: 'Auto to the hospital', amountPaise: 25000, paymentMode: 'cash', paidBy: 'self', ownReason: 'Driver took cash only', attachments: [] });
+    expect(r.status).toBe(201);
+    const id = r.body.expense.id;
+    expect((await karthik.patch(`/expenses/${id}`, { description: 'Auto to JSS Hospital' })).status).toBe(200);
+    const upi = await karthik.post(`/trips/${S.T.mt}/expenses`, { spentAt: minutesAgo(7), category: 'cab', description: 'Cab back', amountPaise: 26000, paymentMode: 'upi', paidBy: 'self', ownReason: 'Office card declined', attachments: [] });
+    expect(upi.status).toBe(400);
+    await approve('trip', id);
+    const meera = as(await login('meera', 'web'));
+    const v = (await meera.get(`/finance/expenses/${id}`)).body;
+    const ok = await meera.post(`/finance/expenses/${id}/verify`, { version: v.version ?? v.expense?.version });
+    expect(ok.status).toBe(200);
+  });
+
   it('warns about a possible duplicate and saves when confirmed (FR-EXP-09)', async () => {
     const rohan = as(await login('rohan'));
     const snap = await rohan.get(`/trips/${S.T.mt}`);
@@ -132,13 +147,19 @@ describe('office money and own money', () => {
     const S2 = S;
     const divya = as(await login('divya'));
     const before = (await divya.get(`/trips/${S2.T.mt}/claim`)).body.totals;
+    const poolSpent = async () => ((await divya.get(`/trips/${S2.T.mt}`)).body.budgets?.pool?.spentPaise as number);
+    const p0 = await poolSpent();
+    expect(typeof p0).toBe('number');
     const office = await divya.post(`/trips/${S2.T.mt}/expenses`, { spentAt: minutesAgo(20), category: 'cab', description: 'Cab from office account', amountPaise: 30000, paymentMode: 'upi', paidBy: 'office', budgetSource: 'pool', attachments: [receipt()] });
     expect(office.status).toBe(201);
     expect(office.body.expense.budgetSource).toBe('pool');
+    const p1 = await poolSpent();
+    expect(p1 - p0).toBe(30000); // office money is taken from the trip budget
     const own = await divya.post(`/trips/${S2.T.mt}/expenses`, { spentAt: minutesAgo(10), category: 'meals', description: 'Lunch, office bank down', amountPaise: 45000, paymentMode: 'cash', paidBy: 'self', ownReason: 'Office bank server down', attachments: [receipt()] });
     expect(own.status).toBe(201);
     expect(own.body.expense.budgetSource).toBeNull();
     expect(own.body.expense.ownReason).toBe('Office bank server down');
+    expect(await poolSpent()).toBe(p1); // own money never touches the trip budget
     const after = (await divya.get(`/trips/${S2.T.mt}/claim`)).body.totals;
     if (after.officePaise !== undefined) expect(after.officePaise - before.officePaise).toBeGreaterThanOrEqual(0);
   });

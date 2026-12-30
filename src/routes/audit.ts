@@ -10,7 +10,7 @@ import { me } from '../lib/auth.js';
 import { parse, zDate, zId } from '../lib/http.js';
 import { inr } from '../lib/money.js';
 
-const { auditLog, trips, users, expenses, departments } = schema;
+const { auditLog, trips, users, expenses, departments, generalExpenses } = schema;
 
 const zQuery = z.object({
   tripId: zId.optional(), actorId: zId.optional(), memberId: zId.optional(), action: z.string().max(60).optional(), entity: z.string().max(30).optional(),
@@ -41,7 +41,7 @@ export function auditHandler(scope: 'finance' | 'admin') {
     const rows = await db.select({ a: auditLog, ref: trips.ref, tripName: trips.name }).from(auditLog).leftJoin(trips, eq(trips.id, auditLog.tripId)).where(cond)
       .orderBy(desc(auditLog.at), desc(auditLog.id)).limit(limit).offset(q.format === 'csv' ? 0 : (q.page - 1) * limit);
     const total = q.format === 'csv' ? rows.length : Number((await db.select({ c: sql<number>`count(*)` }).from(auditLog).where(cond))[0].c);
-    const labels = await itemLabels(rows.map(r => r.a));
+    const labels = await itemLabels(rows.map(r => r.a), new Map(rows.map(r => [r.a.id, r.tripName ?? ''])));
     const nameOf = labels.people;
     const items = rows.map(({ a, ref, tripName }) => ({
       id: a.id, at: a.at, actor: a.actorLabel, actorId: a.actorId, action: a.action, entity: a.entity, entityId: a.entityId,
@@ -62,29 +62,34 @@ export function auditHandler(scope: 'finance' | 'admin') {
 }
 
 /** A short label for what each entry is about: the expense, the budget, the person or the department. */
-async function itemLabels(rows: Array<typeof auditLog.$inferSelect>) {
+async function itemLabels(rows: Array<typeof auditLog.$inferSelect>, tripNames = new Map<number, string>()) {
   const expIds = [...new Set(rows.filter(r => r.entity === 'expense' && r.entityId).map(r => r.entityId!))];
   const userIds = [...new Set(rows.flatMap(r => [r.memberUserId, r.entity === 'user' ? r.entityId : null]).filter((x): x is string => !!x))];
   const deptIds = [...new Set(rows.filter(r => r.entity === 'department' && r.entityId).map(r => r.entityId!))];
+  const geIds = [...new Set(rows.filter(r => r.entity === 'general_expense' && r.entityId).map(r => r.entityId!))];
+  const gens = geIds.length ? await db.select({ id: generalExpenses.id, d: generalExpenses.description, a: generalExpenses.amountPaise }).from(generalExpenses).where(inArray(generalExpenses.id, geIds)) : [];
   const exps = expIds.length ? await db.select({ id: expenses.id, d: expenses.description, a: expenses.amountPaise }).from(expenses).where(inArray(expenses.id, expIds)) : [];
   const people = userIds.length ? await db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, userIds)) : [];
   const depts = deptIds.length ? await db.select({ id: departments.id, name: departments.name }).from(departments).where(inArray(departments.id, deptIds)) : [];
   const peopleMap = new Map(people.map(p => [p.id, p.name]));
   const str = (o: unknown, k: string) => (o && typeof o === 'object' && k in o ? String((o as Record<string, unknown>)[k] ?? '') : '');
   const item = (r: typeof auditLog.$inferSelect): string => {
-    const who = r.memberUserId ? peopleMap.get(r.memberUserId) ?? '' : '';
+    const trip = tripNames.get(r.id) || '';
+    const on = (what: string) => (trip ? `${what} · ${trip}` : what);
+    const fmts = (o: unknown) => { const f = (o as { formats?: unknown })?.formats; return Array.isArray(f) ? f.join(', ').toUpperCase() : ''; };
     switch (r.entity) {
-      case 'expense': { const e = exps.find(x => x.id === r.entityId); return e ? `${e.d} · ${inr(e.a)}` : str(r.after, 'description') || str(r.before, 'description') || `Expense${who ? ` · ${who}` : ''}`; }
-      case 'budget': return r.memberUserId ? `Individual · ${who}` : 'Trip pool';
+      case 'expense': { const e = exps.find(x => x.id === r.entityId); return e ? `${e.d} · ${inr(e.a)}` : str(r.after, 'description') || str(r.before, 'description') || 'Expense'; }
+      case 'general_expense': { const g = gens.find(x => x.id === r.entityId); return g ? `${g.d} · ${inr(g.a)}` : str(r.after, 'description') || 'General expense'; }
+      case 'budget': return r.memberUserId ? 'Individual budget' : 'Trip pool';
       case 'user': return (r.entityId && peopleMap.get(r.entityId)) || str(r.after, 'name') || 'User';
       case 'department': return depts.find(d => d.id === r.entityId)?.name ?? (str(r.after, 'name') || 'Department');
       case 'location': return str(r.after, 'city') || str(r.before, 'city') || 'Location';
       case 'attachment': return str(r.meta, 'name') || str(r.before, 'name') || 'File';
-      case 'member': return who || 'Member';
-      case 'payment': return `Payment${who ? ` · ${who}` : ''}`;
-      case 'claim': return `Claim${who ? ` · ${who}` : ''}`;
-      case 'export': return `Export${who ? ` · ${who}` : ''}`;
-      case 'trip': return 'Trip';
+      case 'member': return on('Trip membership');
+      case 'payment': { const a = Number(str(r.after, 'amountPaise')); return a ? `Payment · ${inr(a)}` : 'Payment'; }
+      case 'claim': return on('Claim');
+      case 'export': return fmts(r.meta) ? `Export · ${fmts(r.meta)}` : 'Export';
+      case 'trip': return trip || str(r.after, 'name') || 'Trip';
       default: return r.entity;
     }
   };

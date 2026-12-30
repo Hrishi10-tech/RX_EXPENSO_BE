@@ -167,7 +167,7 @@ const zExpense = z.object({
 });
 /** Every problem with a new expense comes back at once, so the form can mark all fields (M09·c). */
 const zExpenseCreate = zExpense.superRefine((v, ctx) => {
-  if (v.paidBy !== 'company' && !v.attachments?.length) ctx.addIssue({ code: 'custom', path: ['attachments'], message: 'Attach at least one receipt.' });
+  if (v.paidBy !== 'company' && v.paymentMode !== 'cash' && !v.attachments?.length) ctx.addIssue({ code: 'custom', path: ['attachments'], message: 'Attach at least one receipt.' });
   if (v.paymentMode === 'company' && v.paidBy !== 'company') ctx.addIssue({ code: 'custom', path: ['paidBy'], message: 'Company-paid expenses are paid by the company.' });
 });
 

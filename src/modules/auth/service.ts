@@ -50,7 +50,9 @@ export async function issueTokens(u: UserRow, client: Client, deviceLabel: strin
 export async function profile(u: UserRow) {
   const dept = (await db.select().from(departments).where(eq(departments.id, u.departmentId)))[0];
   const settings = (await db.select().from(userSettings).where(eq(userSettings.userId, u.id)))[0];
+  const mgr = u.managerId ? (await db.select({ id: users.id, name: users.name, email: users.email, designation: users.designation }).from(users).where(eq(users.id, u.managerId)))[0] : undefined;
   return {
+    manager: mgr ? { id: mgr.id, name: mgr.name, email: mgr.email, designation: mgr.designation } : null,
     id: u.id, name: u.name, email: u.email, phone: u.phone, employeeCode: u.employeeCode, designation: u.designation, departmentId: u.departmentId, departmentName: dept?.name ?? '',
     roles: ['employee', ...(u.isFinance ? ['finance'] : []), ...(u.isAdmin ? ['admin'] : [])], isFinance: u.isFinance, isAdmin: u.isAdmin, tier: u.tier,
     settings: { dailyDigest: settings?.dailyDigest ?? false, theme: settings?.theme ?? 'system', notificationPrefs: settings?.notificationPrefs ?? {} },

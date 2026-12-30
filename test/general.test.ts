@@ -18,6 +18,12 @@ const today = () => new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0,
 const path = (p: string) => p.replace('/api/v1', '');
 
 describe('general expenses: any employee, no trip', () => {
+  it('takes a cash general expense without a receipt, but not a UPI one', async () => {
+    const lakshmi = as(await login('lakshmi'));
+    expect((await lakshmi.post('/general-expenses', cab({ paymentMode: 'cash', attachments: [], description: 'Auto, cash only', amountPaise: 12300, spentAt: minutesAgo(400) }))).status).toBe(201);
+    expect((await lakshmi.post('/general-expenses', cab({ paymentMode: 'upi', attachments: [], description: 'Cab, UPI', amountPaise: 12400, spentAt: minutesAgo(420) }))).status).toBe(400);
+  });
+
   it('lets an employee who is on no trip submit one at once, and finance hears about it', async () => {
     const lakshmi = as(await login('lakshmi'));
     const r = await lakshmi.post('/general-expenses', cab({ clientId: 'gen-1', attachments: [receipt('gen-1-a')] }));

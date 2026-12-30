@@ -11,7 +11,7 @@ import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { notify, notifyFinance } from '../../lib/notify.js';
 import { recomputeClaim } from '../domain.js';
 
-const { users, expenses, generalExpenses: ge, trips } = schema;
+const { users, expenses, generalExpenses: ge, trips, notifications } = schema;
 export type MgrStatus = 'awaiting' | 'approved' | 'query' | 'rejected';
 export type Kind = 'trip' | 'general';
 const inr = (p: number) => `₹${(p / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -39,6 +39,23 @@ export async function startApproval(ctx: Ctx, what: { kind: Kind; id: string; re
     body: `${what.ref} · ${inr(what.amountPaise)}: ${what.description}`, data: { kind: what.kind, expenseId: what.id, userId: uid },
   });
   return { mgrStatus: 'awaiting' as const };
+}
+
+/**
+ * After a decision the approver's Alerts say so: the "sent an expense for approval" alerts for this expense are
+ * marked read (for every approver who got one) and the decider gets a line confirming what they did.
+ */
+async function closeRequest(ctx: Ctx, expenseId: string, status: MgrStatus) {
+  const asked = await ctx.tx.update(notifications).set({ readAt: ctx.now })
+    .where(and(eq(notifications.type, 'approval.requested'), isNull(notifications.readAt), sql`${notifications.data}->>'expenseId' = ${expenseId}`))
+    .returning({ title: notifications.title, body: notifications.body });
+  const req = asked[0];
+  const who = req?.title.split(' sent ')[0] ?? 'their';
+  const verb = status === 'approved' ? 'approved' : status === 'query' ? 'sent back' : 'did not approve';
+  await notify(ctx, [ctx.actor.id], {
+    type: `approval.${status}`, title: `You ${verb} ${who === 'their' ? 'an' : `${who}’s`} expense`,
+    body: req?.body ?? '', data: { expenseId },
+  });
 }
 
 /** After approval the expense goes into the finance queue. */
@@ -110,6 +127,7 @@ export async function decide(ctx: Ctx, kind: Kind, id: string, decision: 'approv
     await notify(ctx, [g.userId], { type: `general.manager_${decision}`, title: `${first(ctx.actor.name)} ${lines[status]} your expense`, body: `${g.description} · ${inr(g.amountPaise)}${patch.mgrRemark ? `: ${patch.mgrRemark}` : ''}`, data: { expenseId: id } });
     if (status === 'approved') await toFinance(ctx, 'general', id, { name: who.name, userId: who.id }, g.ref, g.amountPaise, g.description);
   }
+  await closeRequest(ctx, id, status);
   return { id, kind, mgrStatus: status };
 }
 
